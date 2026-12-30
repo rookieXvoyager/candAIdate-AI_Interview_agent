@@ -1,4 +1,5 @@
 import os
+import asyncio
 import json
 import yaml
 from pydantic import BaseModel, Field
@@ -63,7 +64,8 @@ async def generate_assessment(profile: ParsedProfile) -> Assessment:
     # 3. Try Primary Agent (Gemini)
     try:
         print("🧠 [Assessor] Requesting MCQ generation from Gemini...")
-        response = generate_with_fallback(
+        response = await asyncio.to_thread(
+            generate_with_fallback,
             client,
             models=settings.resolved_models,
             contents=user_prompt,
@@ -91,7 +93,8 @@ async def generate_assessment(profile: ParsedProfile) -> Assessment:
         """
         
         print("🚀 [Assessor] Sending request to Groq Llama-3-70B...")
-        completion = groq_client.chat.completions.create(
+        completion = await asyncio.to_thread(
+            groq_client.chat.completions.create,
             model=settings.GROQ_MODEL,
             messages=[
                 {"role": "system", "content": system_instruction + "\n" + schema_instructions},

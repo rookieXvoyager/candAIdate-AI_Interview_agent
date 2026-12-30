@@ -1,16 +1,21 @@
 # POST /api/v1/evaluate/{session_id}
 import asyncio
 import uuid
-from fastapi import APIRouter, HTTPException
+from weakref import WeakValueDictionary
+
+from fastapi import APIRouter, Depends, HTTPException
 from google.cloud import firestore
 
+from app.agents.competency import STATE_FIELD, STRIKES_FIELD
 from app.core.db import db
+from app.core.guardrails import MAX_STRIKES
+from app.core.security import get_current_user_uid, load_owned_session
 from app.evaluation.judge import (
     EvaluationJudge,
     JudgeResult,
     resolve_interviewer_provider,
 )
-from app.evaluation.schemas import CRITERIA, MAX_CRITERION_SCORE
+from app.evaluation.schemas import CRITERIA
 from app.evaluation.validator import (
     SessionPayload,
     applicable_criteria,
@@ -22,6 +27,10 @@ from app.evaluation.validator import (
 
 router = APIRouter()
 judge = EvaluationJudge()
+
+# The browser and the socket's auto-evaluation can ask for the same session at
+# once. The second one waits here, then finds the first one's stored report.
+_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def fallback_overall_feedback(
@@ -220,23 +229,12 @@ def build_judged_report(
     section_scores["interview"] = {"raw_score": interview_score, "attempted": True}
 
     criteria = {}
-    # Show each criterion's rationale in the existing strengths/improvements lists.
-    interview_strengths, interview_improvements = [], []
     for name in CRITERIA:
         criterion = getattr(evaluation.criteria, name)
         criteria[name] = {
             **criterion.model_dump(exclude_none=True),
             "applicable": name in applicable,
         }
-        if name in applicable:
-            line = (
-                f"{name.replace('_', ' ').capitalize()} "
-                f"({criterion.score}/{MAX_CRITERION_SCORE}): {criterion.reasoning}"
-            )
-            if criterion.score >= 2:
-                interview_strengths.append(line)
-            else:
-                interview_improvements.append(line)
 
     section_feedback = {
         "mcq": {
@@ -245,9 +243,7 @@ def build_judged_report(
         },
         "interview": {
             "score": interview_score,
-            "summary": feedback.interview.summary,
-            "strengths": interview_strengths + feedback.interview.strengths,
-            "improvements": interview_improvements + feedback.interview.improvements,
+            **feedback.interview.model_dump(),
         },
     }
     if coding_present:
@@ -309,7 +305,7 @@ async def save_evaluation_report(session_id: str, evaluation_data: dict) -> str:
         "overall_feedback": evaluation_data.get("overall_feedback") or {},
         "ended_early": bool(evaluation_data.get("ended_early", False)),
         "candidate_answer_count": int(
-            evaluation_data.get("candidate_answer_count", 0)
+            evaluation_data.get("candidate_answer_count") or 0
         ),
         "metrics": evaluation_data.get("metrics") or [],
         "criteria": evaluation_data.get("criteria") or {},
@@ -323,6 +319,8 @@ async def save_evaluation_report(session_id: str, evaluation_data: dict) -> str:
         session_ref,
         {
             "status": "completed",
+            # Stops a socket that is still open from adding turns after grading.
+            f"{STATE_FIELD}.completed": True,
             "evaluation_id": evaluation_id,
             "overall_score": overall_score,
             "score": overall_score,
@@ -333,75 +331,92 @@ async def save_evaluation_report(session_id: str, evaluation_data: dict) -> str:
             "evaluation_report": evaluation_data,
         },
     )
-    batch.commit()
+    await asyncio.to_thread(batch.commit)
     return evaluation_id
 
 
+def _with_defaults(report: dict, session: dict) -> dict:
+    """Fill in what reports saved by earlier versions do not have."""
+    score = _clamp_score(report.get("overall_score", report.get("score", 0)))
+    return {
+        **report,
+        "score": score,
+        "overall_score": score,
+        "score_breakdown": report.get("score_breakdown") or {},
+        "section_feedback": report.get("section_feedback") or {},
+        "overall_feedback": report.get("overall_feedback") or {},
+        "strengths": report.get("strengths") or [],
+        "weaknesses": report.get("weaknesses") or [],
+        "detailed_feedback": (
+            report.get("detailed_feedback") or "No detailed feedback was generated."
+        ),
+        "metrics": report.get("metrics") or [],
+        "criteria": report.get("criteria") or {},
+        "judge": report.get("judge") or {},
+        "ended_early": bool(
+            report.get("ended_early", session.get("ended_early", True))
+        ),
+        "candidate_answer_count": int(report.get("candidate_answer_count") or 0),
+    }
+
+
+def _ended_early(session: dict) -> bool:
+    """Whether the interview stopped short. The socket's own ``ended_early`` flag
+    can still be missing here, because the browser may ask for the evaluation
+    before the server has noticed the disconnect."""
+    state = session.get(STATE_FIELD) or {}
+    return bool(
+        session.get("ended_early")
+        or (state and not state.get("completed"))
+        or int(session.get(STRIKES_FIELD) or 0) >= MAX_STRIKES
+    )
+
+
 @router.post("/{session_id}")
-async def evaluate_interview_session(session_id: str):
-    session_ref = db.collection("sessions").document(session_id)
-    session_snapshot = session_ref.get()
-    if not session_snapshot.exists:
-        raise HTTPException(status_code=404, detail="Interview session not found.")
+async def evaluate_owned_session(
+    session_id: str, uid: str = Depends(get_current_user_uid)
+):
+    """Evaluate the caller's own session, or return its stored report."""
+    context, _ = await load_owned_session(db, session_id, uid)
+    return await evaluate_interview_session(context.session_id)
 
-    session_data = session_snapshot.to_dict() or {}
 
+async def evaluate_interview_session(session_id: str) -> dict:
+    """Evaluate a session once. Not a route: the caller must have checked that the
+    session belongs to the user."""
+    async with _locks.setdefault(session_id, asyncio.Lock()):
+        snapshot = await asyncio.to_thread(
+            db.collection("sessions").document(session_id).get
+        )
+        if not snapshot.exists:
+            raise HTTPException(status_code=404, detail="Interview session not found.")
+        session_data = snapshot.to_dict() or {}
+        response = await _evaluate(session_id, session_data)
+
+    # What the evidence ids point at, so that the page can show it. Not stored:
+    # the session already holds all of it.
+    records = SessionPayload.from_session(session_data).to_prompt_dict()
+    return {**response, "data": {**response["data"], "session_records": records}}
+
+
+async def _evaluate(session_id: str, session_data: dict) -> dict:
     if session_data.get("status") == "completed":
-        stored_report = session_data.get("evaluation_report")
+        report = session_data.get("evaluation_report")
         evaluation_id = session_data.get("evaluation_id")
-        if isinstance(stored_report, dict) and stored_report:
-            stored_report["overall_score"] = _clamp_score(
-                stored_report.get(
-                    "overall_score",
-                    stored_report.get("score", 0),
-                )
+        if not (isinstance(report, dict) and report) and evaluation_id:
+            existing = await asyncio.to_thread(
+                db.collection("evaluations").document(evaluation_id).get
             )
-            stored_report["score"] = stored_report["overall_score"]
-            stored_report["score_breakdown"] = (
-                stored_report.get("score_breakdown") or {}
-            )
-            stored_report["section_feedback"] = (
-                stored_report.get("section_feedback") or {}
-            )
-            stored_report["overall_feedback"] = (
-                stored_report.get("overall_feedback") or {}
-            )
+            report = (existing.to_dict() or {}) if existing.exists else None
+        if isinstance(report, dict) and report:
             return {
                 "status": "success",
                 "evaluation_id": evaluation_id,
-                "data": stored_report,
+                "data": _with_defaults(report, session_data),
                 "idempotent": True,
             }
-        if evaluation_id:
-            existing = db.collection("evaluations").document(evaluation_id).get()
-            if existing.exists:
-                data = existing.to_dict() or {}
-                data["overall_score"] = _clamp_score(
-                    data.get("overall_score", data.get("score", 0))
-                )
-                data["score"] = data["overall_score"]
-                data["score_breakdown"] = data.get("score_breakdown") or {}
-                data["section_feedback"] = data.get("section_feedback") or {}
-                data["overall_feedback"] = data.get("overall_feedback") or {}
-                data["strengths"] = data.get("strengths") or []
-                data["weaknesses"] = data.get("weaknesses") or []
-                data["detailed_feedback"] = (
-                    data.get("detailed_feedback")
-                    or "No detailed feedback was generated."
-                )
-                data["metrics"] = data.get("metrics") or []
-                data["ended_early"] = bool(data.get("ended_early", True))
-                data["candidate_answer_count"] = int(
-                    data.get("candidate_answer_count", 0)
-                )
-                return {
-                    "status": "success",
-                    "evaluation_id": evaluation_id,
-                    "data": data,
-                    "idempotent": True,
-                }
 
-    target_role = session_data.get("targetRole", "Software Engineer")
+    target_role = session_data.get("targetRole") or "Software Engineer"
     payload = SessionPayload.from_session(session_data)
     candidate_answer_count = sum(
         turn["speaker"] == "candidate" for turn in payload.turns.values()
@@ -436,9 +451,7 @@ async def evaluate_interview_session(session_id: str):
         eval_dict = build_judged_report(
             result, payload, section_scores, coding_present
         )
-        eval_dict["ended_early"] = bool(
-            session_data.get("ended_early", False)
-        )
+        eval_dict["ended_early"] = _ended_early(session_data)
         eval_dict["candidate_answer_count"] = candidate_answer_count
 
         evaluation_id = await save_evaluation_report(session_id, eval_dict)
@@ -449,9 +462,10 @@ async def evaluate_interview_session(session_id: str):
         }
 
     except Exception as error:
-        print(f"🚨 [Coach fallback] {error}")
+        # Type only: judge errors can quote the candidate.
+        print(f"🚨 [Evaluation fallback] {type(error).__name__}")
         eval_dict = fallback_overall_feedback(
-            ended_early=True,
+            ended_early=_ended_early(session_data),
             candidate_answer_count=candidate_answer_count,
             mcq_score=section_scores["mcq"]["raw_score"],
             coding_score=section_scores["coding"]["raw_score"],

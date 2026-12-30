@@ -39,14 +39,22 @@ async def save_candidate_profile(uid:str, profile_data:dict)->str:
 
     return uid
 
-async def save_mcq_assessment(session_id:str, uid:str, target_role:str, assessment_data :dict)-> str:
+async def save_mcq_assessment(
+    session_id:str,
+    uid:str,
+    target_role:str,
+    assessment_data :dict,
+    setup :dict | None = None,
+)-> str:
     """
-    Creates a new interview session in the /sessions collection and stores the generated quiz
+    Creates a new interview session in the /sessions collection and stores the generated quiz.
+    ``setup`` holds the server-built track, competency matrix and counters.
     """
 
     doc_ref=db.collection("sessions").document(session_id)
 
     doc_ref.set({
+        **(setup or {}),
         "uid":uid,
         "targetRole":target_role,
         "status":"pending_assessment",

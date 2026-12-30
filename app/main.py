@@ -1,3 +1,4 @@
+import logging
 import os
 import sys
 from fastapi import FastAPI, Request, status
@@ -9,6 +10,10 @@ from app.api.v1.setup import router as setup_router
 from app.api.v1.stream import router as stream_router
 from app.api.v1.evaluate import router as evaluate_router
 from app.api.v1.coding import router as coding_router
+from app.core.security import RedactUrlTokens
+
+for uvicorn_logger in ("uvicorn.error", "uvicorn.access"):
+    logging.getLogger(uvicorn_logger).addFilter(RedactUrlTokens())
 
 print(f"[BOOT] main imported from={__file__} cwd={os.getcwd()} py={sys.executable}")
 

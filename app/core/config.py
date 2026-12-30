@@ -20,6 +20,16 @@ class Settings(BaseSettings):
     GROQ_API_BASE: str = "https://api.groq.com/openai/v1"
     GROQ_MODEL: str = "openai/gpt-oss-120b"
 
+    # LLM topic check on every candidate turn. It fails closed: when neither
+    # provider answers in time the turn is refused, without a strike. Turning it
+    # off leaves the English-only regex heuristic.
+    TOPIC_CLASSIFIER_ENABLED: bool = True
+    TOPIC_CLASSIFIER_TIMEOUT_SECONDS: float = 3.0  # per provider
+
+    # How long a dropped interview socket may reconnect before the session is
+    # evaluated without it.
+    AUTO_EVALUATE_DELAY_SECONDS: float = 30.0
+
     # Optional keys (Set to None by default so the app doesn't crash if we haven't configured them yet)
     AZURE_SPEECH_KEY: Optional[str] = None
     AZURE_SPEECH_REGION: Optional[str] = None

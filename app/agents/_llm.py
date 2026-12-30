@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import os
-from typing import TypeVar
+from typing import Any, TypeVar
 
 import yaml
 from pydantic import BaseModel
@@ -86,25 +86,42 @@ async def _call_groq(system: str, prompt: str, temperature: float) -> str | None
     return completion.choices[0].message.content
 
 
-async def generate_structured(
-    *, system: str, prompt: str, schema: type[T], temperature: float = 0.4
-) -> T:
-    """Return a ``schema`` instance from Gemini, or from Groq if Gemini fails.
+async def generate_tagged(
+    *,
+    system: str,
+    prompt: str,
+    schema: type[T],
+    temperature: float = 0.4,
+    provider_timeout: float | None = None,
+) -> tuple[T, str]:
+    """Return a ``schema`` instance and the provider that wrote it: ``"gemini"``,
+    or ``"groq"`` if Gemini fails.
 
     The schema travels in the prompt (rather than Gemini's ``response_schema``)
     because free-form maps such as tool arguments are not portable across both
-    providers. Output that does not validate counts as a provider failure.
+    providers. Output that does not validate counts as a provider failure, and so
+    does taking longer than ``provider_timeout`` seconds: a provider that hangs
+    must not use up the time the next one needs.
     """
     system = (
         f"{system}\n\nRespond ONLY with one raw JSON object matching this JSON schema:\n"
         f"{json.dumps(schema.model_json_schema())}"
     )
     last_error: Exception | None = None
-    for name, call in (("Gemini", _call_gemini), ("Groq", _call_groq)):
+    for name, call in (("gemini", _call_gemini), ("groq", _call_groq)):
         try:
-            return _parse(await call(system, prompt, temperature), schema)
+            text = await asyncio.wait_for(
+                call(system, prompt, temperature), provider_timeout
+            )
+            return _parse(text, schema), name
         except Exception as exc:  # noqa: BLE001 - any failure moves to the next provider
             # Type only: provider and validation errors can echo candidate data.
             logger.warning("%s structured call failed: %s", name, type(exc).__name__)
             last_error = exc
     raise LLMUnavailableError("All LLM providers failed") from last_error
+
+
+async def generate_structured(**request: Any) -> Any:
+    """``generate_tagged`` for callers that do not need the provider."""
+    result, _ = await generate_tagged(**request)
+    return result

@@ -61,11 +61,8 @@ class CodingProblem(ProblemDraft):
     difficulty: str
 
     def to_bank_document(self) -> dict[str, Any]:
-        """The ``coding_bank`` document shape.
-
-        Leaves out the reference solution because ``GET /questions`` strips only
-        ``hidden_test_cases`` before returning a stored document.
-        """
+        """The ``coding_bank`` document shape, which leaves out the reference
+        solution: nothing needs it once the problem is verified."""
         return self.model_dump(exclude={"reference_solution"})
 
     def to_public(self) -> dict[str, Any]:
