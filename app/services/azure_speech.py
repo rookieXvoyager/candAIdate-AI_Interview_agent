@@ -1,3 +1,4 @@
+import asyncio
 import azure.cognitiveservices.speech as speechsdk
 import base64
 import os
@@ -35,7 +36,7 @@ async def transcribe_audio_to_text(base64_audio: str) -> str:
         speech_recognizer = speechsdk.SpeechRecognizer(speech_config=speech_config, audio_config=audio_config)
 
         # Sync result
-        result = speech_recognizer.recognize_once()
+        result = await asyncio.to_thread(speech_recognizer.recognize_once)
 
         if result.reason == speechsdk.ResultReason.RecognizedSpeech:
             return result.text
@@ -53,7 +54,9 @@ async def generate_speech_from_text(text: str) -> str:
         speech_config = get_speech_config()
         speech_synthesizer = speechsdk.SpeechSynthesizer(speech_config=speech_config, audio_config=None)
 
-        result = speech_synthesizer.speak_text_async(text).get()
+        result = await asyncio.to_thread(
+            lambda: speech_synthesizer.speak_text_async(text).get()
+        )
 
         if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
             return base64.b64encode(result.audio_data).decode('utf-8')

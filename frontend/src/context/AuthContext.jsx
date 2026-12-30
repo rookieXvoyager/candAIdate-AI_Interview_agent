@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useState } from "react";
 import {
   fetchSignInMethodsForEmail,
   getRedirectResult,
@@ -129,11 +129,12 @@ export function AuthProvider({ children }) {
   /**
    * Retrieve the active user's Firebase JWT.
    * Used for `Authorization: Bearer <token>` headers and the WS `?token=` param.
+   * Stable, because the interview socket reconnects whenever it changes.
    */
-  const getToken = async () => {
-    if (!auth.currentUser) throw new Error("No authenticated user.");
+  const getToken = useCallback(async () => {
+    if (!auth?.currentUser) throw new Error("No authenticated user.");
     return auth.currentUser.getIdToken();
-  };
+  }, []);
 
   const value = {
     currentUser,

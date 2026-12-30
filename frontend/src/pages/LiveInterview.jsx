@@ -35,6 +35,7 @@ export default function LiveInterview() {
   const finalTranscriptRef = useRef("");
   const interimTranscriptRef = useRef("");
   const inputRef = useRef("");
+  const lastSentRef = useRef("");
   const voiceEnabledRef = useRef(true);
   const pendingGreetingRef = useRef("");
   const generateFeedbackRef = useRef(null);
@@ -51,6 +52,9 @@ export default function LiveInterview() {
   const [ending, setEnding] = useState(false);
   const [interviewComplete, setInterviewComplete] = useState(false);
   const [feedbackError, setFeedbackError] = useState("");
+  const [guardrailNotice, setGuardrailNotice] = useState("");
+  const [connectionError, setConnectionError] = useState("");
+  const [connectionAttempt, setConnectionAttempt] = useState(0);
 
   useEffect(() => {
     inputRef.current = input;
@@ -312,14 +316,18 @@ export default function LiveInterview() {
         const token = await getToken();
         if (!active) return;
 
+        // Browsers cannot set headers on a WebSocket, so the token goes in the URL.
         socket = new WebSocket(
-          `${WS_BASE}/api/v1/interview/stream/${sessionId}?token=${token}`
+          `${WS_BASE}/api/v1/interview/stream/${encodeURIComponent(sessionId)}` +
+            `?token=${encodeURIComponent(token)}`
         );
         wsRef.current = socket;
         setAiThinking(true);
 
         socket.onopen = () => {
-          if (wsRef.current === socket) setStatus("open");
+          if (wsRef.current !== socket) return;
+          setStatus("open");
+          setConnectionError("");
         };
 
         socket.onmessage = (event) => {
@@ -352,6 +360,18 @@ export default function LiveInterview() {
               ]);
               pendingGreetingRef.current = text;
               void speakText(text, messages.length === 0);
+
+              const strikes = parsed.guardrail?.strikes || 0;
+              setGuardrailNotice(
+                strikes > 0
+                  ? `Warning ${strikes} of ${parsed.guardrail.max_strikes}: the interview ends at ${parsed.guardrail.max_strikes}. Please keep to the interview.`
+                  : ""
+              );
+              // The answer was not taken, so put it back to edit or send again.
+              if (parsed.retry && !inputRef.current.trim()) {
+                inputRef.current = lastSentRef.current;
+                setInput(lastSentRef.current);
+              }
               if (parsed.interview_complete) {
                 void handleInterviewComplete(text);
               }
@@ -361,23 +381,41 @@ export default function LiveInterview() {
           }
         };
 
-        socket.onclose = () => {
-          if (wsRef.current === socket) {
-            setStatus(endingRef.current ? "closed" : "error");
+        socket.onclose = (event) => {
+          if (wsRef.current !== socket) return;
+          setStatus(endingRef.current ? "closed" : "error");
+          setAiThinking(false);
+          if (!endingRef.current && !interviewCompleteRef.current) {
+            setConnectionError(
+              event.reason ||
+                "The connection was lost. Your answers so far are saved."
+            );
           }
         };
-      } catch {
-        if (active) setStatus("error");
+      } catch (error) {
+        if (active) {
+          setStatus("error");
+          setConnectionError(error?.message || "Could not connect.");
+        }
       }
     })();
 
     return () => {
       active = false;
+      // Our own close is not a lost connection.
+      if (wsRef.current === socket) wsRef.current = null;
       if (socket) socket.close();
       cancelVoice();
       stopRecognition("idle", true);
     };
-  }, [sessionId, getToken, navigate]);
+  }, [sessionId, getToken, navigate, connectionAttempt]);
+
+  // The server restores the turn count, the transcript and any warnings.
+  const reconnect = () => {
+    setConnectionError("");
+    setStatus("connecting");
+    setConnectionAttempt((attempt) => attempt + 1);
+  };
 
   useEffect(() => {
     scrollRef.current?.scrollTo({
@@ -393,6 +431,7 @@ export default function LiveInterview() {
 
     cancelVoice();
     stopRecognition("idle", false);
+    lastSentRef.current = text;
     wsRef.current?.send(JSON.stringify({ type: "text", text }));
     setMessages((previous) => [
       ...previous,
@@ -471,14 +510,13 @@ export default function LiveInterview() {
     stopRecognition("idle", true);
     cancelVoice();
 
-    if (voiceEnabledRef.current) {
-      await Promise.race([
-        speakText(closingText, false),
-        new Promise((resolve) => window.setTimeout(resolve, 8000)),
-      ]);
-    } else {
-      await new Promise((resolve) => window.setTimeout(resolve, 1500));
-    }
+    // Leave time to read the closing message, also when it cannot be spoken.
+    const readable = new Promise((resolve) => window.setTimeout(resolve, 2000));
+    await Promise.race([
+      speakText(closingText, false),
+      new Promise((resolve) => window.setTimeout(resolve, 8000)),
+    ]);
+    await readable;
 
     await generateFeedbackRef.current();
   };
@@ -578,6 +616,28 @@ export default function LiveInterview() {
             >
               Retry Generating Feedback
             </button>
+          </div>
+        )}
+
+        {connectionError && !ending && (
+          <div className="flex items-center justify-between gap-4 border-x border-b border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+            <span>{connectionError}</span>
+            <button
+              type="button"
+              onClick={reconnect}
+              className="shrink-0 rounded-lg border border-rose-400/40 px-3 py-1.5 font-semibold text-rose-200"
+            >
+              Reconnect
+            </button>
+          </div>
+        )}
+
+        {guardrailNotice && !interviewComplete && (
+          <div
+            role="alert"
+            className="border-x border-b border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm text-amber-200"
+          >
+            {guardrailNotice}
           </div>
         )}
 

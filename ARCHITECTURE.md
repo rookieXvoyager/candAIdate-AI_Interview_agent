@@ -60,7 +60,7 @@ flowchart TD
     B --> PA[Parser Agent]
     D --> AA[Assessor Agent]
     G --> IA[Interviewer Agent]
-    H --> CA[Coach Agent]
+    H --> CA[Evaluation Judge]
 ```
 
 The persisted session state is:
@@ -86,8 +86,10 @@ flowchart TB
     subgraph AGENTS["AI agent layer"]
         Parser["Parser Agent"]
         Assessor["Assessor Agent"]
-        Interviewer["Interviewer Agent"]
-        Coach["Coach Agent"]
+        Problems["Coding Problem Agent"]
+        Interviewer["Interviewer Agent<br/>turn controller + tools + shadow critic"]
+        Topic["Topic Classifier"]
+        Coach["Evaluation Judge"]
     end
 
     subgraph PROVIDERS["Model and infrastructure providers"]
@@ -99,7 +101,10 @@ flowchart TB
 
     Setup --> Parser
     Setup --> Assessor
+    Setup --> Problems
+    Problems --> Judge0
     Coding --> Judge0
+    Interview --> Topic
     Interview --> Interviewer
     Evaluate --> Coach
 
@@ -107,6 +112,10 @@ flowchart TB
     Assessor --> Gemini
     Interviewer --> Gemini
     Interviewer --> Groq
+    Problems --> Gemini
+    Problems --> Groq
+    Topic --> Gemini
+    Topic --> Groq
     Coach --> Gemini
     Coach --> Groq
 
@@ -122,7 +131,10 @@ The Parser Agent:
 
 - Accepts PDF, DOCX, or TXT resume content.
 - Reads the target job description.
-- Produces a structured candidate profile.
+- Produces a structured candidate profile, including a `projects` list (empty for
+  profiles parsed before it existed).
+- Runs behind guardrails: an upload that contains instructions to an AI is rejected
+  before the model sees it, and extracted fields that do are dropped.
 - Persists the profile through `app/core/db.py`.
 
 ### Assessor Agent
@@ -137,15 +149,43 @@ The Assessor Agent:
 
 The Interviewer Agent:
 
-- Maintains the conversation history.
-- Uses the Gemini model chain first.
-- Falls back to Groq for provider failures.
-- Appends `[INTERVIEW_COMPLETE]` when closing.
-- Uses a server-side candidate-answer cap of 7 turns.
+- Runs in `AgentTurnController` (`app/agents/competency.py`), which claims each turn in
+  a Firestore transaction. The cap of 10 turns and the limit of 2 tool calls per turn
+  hold across retries, reconnects and parallel sockets.
+- Works towards a competency matrix built from the track and the profile, and stops
+  early once every competency is settled.
+- Uses Gemini first, then Groq, then a rule-based question. Each transcript entry
+  records which provider wrote it.
+- Calls four tools (`app/agents/tools.py`). They are bound to the server's
+  `ServerContext`; a call that supplies a `uid` or `session_id` is rejected.
+- Gets a private hint from a shadow critic every second turn.
 
-### Coach Agent
+### Coding Problem Agent
 
-The Coach Agent:
+- Writes a problem for the session's track, runs its own solution on Judge0 against
+  every test, and repairs it up to three times (`app/agents/coding_verifier.py`).
+- Verified problems go to `generated_problems` without the solution. If none passes,
+  the session uses `coding_bank`.
+
+### Guardrails
+
+`app/core/guardrails.py` has four gates. Each fails closed.
+
+| Gate | Where | What it does |
+|---|---|---|
+| Input | every interview message | blocks injection and off-topic turns, counts strikes |
+| Artifact | resume, JD, profile fields | rejects or drops text that instructs a model |
+| Tool call | every tool call | strict arguments, server-side identity |
+| Output | every interviewer reply | blocks leaks of any prompt in `app/prompts/`, one retry |
+
+A blocked message uses no turn and is not graded. A retry by the output gate does not
+count as a turn either. The topic check asks Gemini, then Groq; if neither answers, the
+message is refused without a strike. `TOPIC_CLASSIFIER_ENABLED=false` leaves only a
+regex heuristic for English.
+
+### Evaluation Judge
+
+The Evaluation Judge:
 
 - Reads the live transcript.
 - Reads MCQ accuracy and breakdown.
@@ -183,6 +223,7 @@ sequenceDiagram
     React->>API: REST request with Bearer ID token
     API->>Admin: verify_id_token
     Admin-->>API: verified uid
+    API->>API: Check that uid owns the session (ServerContext)
     API->>Firestore: read/write uid-scoped session data
     Firestore-->>React: Dashboard and History queries
 ```
@@ -212,10 +253,12 @@ flowchart LR
     S[(sessions)]
     E[(evaluations)]
     C[(coding_bank)]
+    G[(generated_problems)]
 
     U -->|uid| S
     S -->|evaluation_id| E
     C -->|question_id| S
+    G -->|question_id| S
 
     subgraph Users["users/{uid}"]
         UP[parsed profile]
@@ -226,7 +269,11 @@ flowchart LR
         ST[status]
         MC[mcq_quiz / mcq_answers / mcq_result]
         CR[coding_result / submitted code / verdicts]
-        TR[transcript]
+        TK[track / track_id / competency_matrix]
+        AS[agent_state: turn_count, completed]
+        SK[strike_count]
+        CP[coding_problem: status, question_id]
+        TR[transcript: ordered, one entry per turn_id]
         EB[ended_early]
         ER[evaluation_report]
         OS[overall_score / score_breakdown]
@@ -256,6 +303,12 @@ completed
 cancelled
 ```
 
+The browser reads its own `sessions` documents, and cancels one by writing `status`.
+The repository has no Firestore rules file, so check the deployed rules: clients should
+be able to write nothing but that status change. A client that can write
+`strike_count`, `agent_state` or scores can undo the limits enforced here. Clients need
+no access to `coding_bank` or `generated_problems`.
+
 ## 6. Judge0 Coding Pipeline
 
 ```mermaid
@@ -268,8 +321,8 @@ sequenceDiagram
     participant R as Redis
     participant FS as Firestore
 
-    UI->>API: GET /coding/questions
-    API->>FS: Read coding_bank problems
+    UI->>API: GET /coding/questions?session_id
+    API->>FS: Read the session's generated problem and coding_bank
     FS-->>UI: Visible problem + starter template
 
     UI->>API: POST /coding/execute
@@ -284,7 +337,7 @@ sequenceDiagram
     API->>J: Submit every hidden test case
     J-->>API: pass/fail/verdict outputs
     API->>FS: Persist code, pass total, verdicts
-    API->>FS: Set status=pending_interview
+    API->>FS: Set status=pending_interview unless the interview has started
     API-->>UI: submission result
 ```
 
@@ -302,6 +355,8 @@ sequenceDiagram
     participant Groq as Groq
     participant FS as Firestore
 
+    UI->>WS: Connect with Firebase ID token
+    WS->>FS: Verify owner, restore turns and strikes
     WS-->>UI: ai_response / ai_message
     UI->>TTS: Speak interviewer text
     Candidate->>STT: Record or pause/resume speech
@@ -309,13 +364,14 @@ sequenceDiagram
     UI->>UI: Put transcript in editable textarea
     Candidate->>UI: Enter or Send
     UI->>WS: {"type":"text","text":"answer"}
+    WS->>WS: Input gate (strike or refuse)
     WS->>Agent: Candidate answer
     Agent->>Gemini: Generate next question
     alt Gemini unavailable or exhausted
         Agent->>Groq: GPT-OSS fallback
     end
     Agent-->>WS: Response or closing marker
-    WS->>FS: Persist interviewer/candidate transcript
+    WS->>FS: Append transcript entries by turn_id
     WS-->>UI: ai_message + interview_complete
     UI->>TTS: Wait for closing utterance
     UI->>WS: Close cleanly
@@ -406,6 +462,10 @@ The evaluation response includes:
 The endpoint is idempotent. Completed sessions return the stored report when
 possible. Empty interviews return deterministic zero-answer reports and complete
 the session.
+
+If the browser disconnects and does not come back within
+`AUTO_EVALUATE_DELAY_SECONDS`, the server evaluates the session itself. That timer lives
+in the API process, so a restart drops it; the feedback page then evaluates on demand.
 
 ## 9. Deployment Pipeline
 

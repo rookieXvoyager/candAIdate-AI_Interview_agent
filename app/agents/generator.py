@@ -1,3 +1,4 @@
+import asyncio
 import os
 
 from google import genai
@@ -41,7 +42,8 @@ async def generate_sample_jd(role: str, experience: str) -> str:
             "gemini-3.5-flash-lite",
         )
 
-        response = client.models.generate_content(
+        response = await asyncio.to_thread(
+            client.models.generate_content,
             model=gemini_model,
             contents=prompt,
             config={

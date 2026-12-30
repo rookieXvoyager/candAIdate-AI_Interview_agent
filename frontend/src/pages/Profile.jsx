@@ -17,7 +17,7 @@ function Pill({ children, tone = "slate" }) {
 
 export default function Profile() {
   const { getToken } = useAuth();
-  const { profile, setAssessment, setSessionId, setMcqResult, setCodingResult } =
+  const { profile, track, setAssessment, setSessionId, setMcqResult, setCodingResult } =
     useInterview();
   const navigate = useNavigate();
 
@@ -51,7 +51,8 @@ export default function Profile() {
           "Content-Type": "application/json",
           Authorization: `Bearer ${token}`,
         },
-        body: JSON.stringify(profile),
+        // The track shapes the quiz role, the interview and the coding problem.
+        body: JSON.stringify({ ...profile, track_id: track?.id }),
       });
 
       if (!res.ok) {

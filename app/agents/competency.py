@@ -1,14 +1,18 @@
 """Competency matrix and bounded turn controller for the live interview.
 
 Every limit here is enforced in Python: tool calls per turn, turns per session,
-and the order in which a competency may change state. The LLM only proposes.
+strikes, and the order in which a competency may change state. The LLM only
+proposes.
 
-Typical wiring, with ``session_id`` from the route and ``uid`` from the verified
-Firebase JWT::
+Typical wiring, with ``context`` from ``app.core.security.load_owned_session``
+(see ``app.api.v1.stream``)::
 
-    store = SessionStore(db, session_id=session_id, uid=uid)
-    await initialize_competency_matrix(store, jd_text=jd_text)
-    controller = AgentTurnController(SessionToolbox(store), critic=LLMShadowCritic())
+    store = SessionStore.for_context(db, context)
+    await initialize_competency_matrix(store)
+    controller = AgentTurnController(
+        SessionToolbox(store), critic=LLMShadowCritic(),
+        leak_detector=LeakDetector.from_prompt_dir(),
+    )
     result = await controller.run_turn(candidate_text)
 """
 import asyncio
@@ -23,7 +27,16 @@ from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, Field
 
-from app.agents._llm import generate_structured, load_prompt
+from app.agents._llm import generate_structured, generate_tagged, load_prompt
+from app.core.guardrails import (
+    MAX_STRIKES,
+    UNTRUSTED_DATA_NOTICE,
+    LeakDetector,
+    OutputGate,
+    ServerContext,
+    gate_label,
+    gate_profile,
+)
 
 if TYPE_CHECKING:
     from app.agents.tools import SessionToolbox
@@ -32,7 +45,7 @@ logger = logging.getLogger(__name__)
 
 # Hard ceilings. Callers may ask for less, never for more.
 MAX_TOOL_CALLS_PER_TURN = 2
-MAX_TURNS = 10
+MAX_TURNS = 10  # The only interview length cap; the count is kept in Firestore.
 CRITIC_INTERVAL = 2
 
 MAX_COMPETENCIES = 8
@@ -43,8 +56,18 @@ MAX_EVIDENCE_CHARS = 500
 
 MATRIX_FIELD = "competency_matrix"
 STATE_FIELD = "agent_state"
+STRIKES_FIELD = "strike_count"
+TRANSCRIPT_FIELD = "transcript"
 COMPLETE_MARKER = "[INTERVIEW_COMPLETE]"
 CLOSING_MESSAGE = "Thank you for your answers. That concludes the interview."
+GENERIC_QUESTION = (
+    "Thanks. Could you walk me through a recent technical challenge "
+    "and how you solved it?"
+)
+DEFAULT_TRACK = "Software Engineer"
+
+# Sessions in these states accept no more interview turns or code.
+CLOSED_STATUSES = frozenset({"completed", "cancelled"})
 
 
 # ---------------------------------------------------------------------------
@@ -65,6 +88,7 @@ _TRANSITIONS: dict[CompetencyState, frozenset[CompetencyState]] = {
     CompetencyState.VERIFIED: frozenset(),
     CompetencyState.GAP_IDENTIFIED: frozenset(),
 }
+_FINAL_STATES = frozenset(state for state, after in _TRANSITIONS.items() if not after)
 
 # First match wins, so more specific tracks come first.
 _TRACK_BASELINES: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
@@ -148,7 +172,7 @@ class CompetencyMatrix(BaseModel):
         stored = session.get(MATRIX_FIELD)
         if stored:
             return cls.model_validate(stored)
-        return cls(track=session.get("targetRole") or "Software Engineer")
+        return cls(track=session_track(session))
 
     def transition(
         self, name: str, new_state: CompetencyState, *, evidence: str = "", turn: int = 0
@@ -178,6 +202,18 @@ class CompetencyMatrix(BaseModel):
                     return item
         return None
 
+    @property
+    def resolved(self) -> bool:
+        """True once every competency is verified or a known gap."""
+        return bool(self.competencies) and all(
+            item.state in _FINAL_STATES for item in self.competencies
+        )
+
+
+def session_track(session: Mapping[str, Any]) -> str:
+    """The track chosen at setup, or the role on sessions that predate tracks."""
+    return gate_label(session.get("track") or session.get("targetRole"), DEFAULT_TRACK)
+
 
 # ---------------------------------------------------------------------------
 # Session state (Firestore)
@@ -188,6 +224,10 @@ class SessionAccessError(PermissionError):
 
 class SessionNotFoundError(LookupError):
     """The session document does not exist."""
+
+
+class SessionClosedError(RuntimeError):
+    """The session is completed or cancelled."""
 
 
 @dataclass(frozen=True)
@@ -208,6 +248,11 @@ class SessionStore:
         self._db = db
         self._session_id = session_id
         self._uid = uid
+        self.context = ServerContext(uid=uid, session_id=session_id)
+
+    @classmethod
+    def for_context(cls, db: Any, context: ServerContext) -> "SessionStore":
+        return cls(db, session_id=context.session_id, uid=context.uid)
 
     def _ref(self) -> Any:
         return self._db.collection("sessions").document(self._session_id)
@@ -224,11 +269,14 @@ class SessionStore:
         return self._owned(await asyncio.to_thread(self._ref().get))
 
     async def load_profile(self) -> dict[str, Any]:
+        """The owner's resume profile, already through ``gate_profile``."""
         await self.load()
         snapshot = await asyncio.to_thread(
             self._db.collection("users").document(self._uid).get
         )
-        return ((snapshot.to_dict() or {}).get("profile") or {}) if snapshot.exists else {}
+        if not snapshot.exists:
+            return {}
+        return gate_profile((snapshot.to_dict() or {}).get("profile") or {})
 
     async def mutate(
         self, change: Callable[[dict[str, Any]], tuple[dict[str, Any] | None, Any]]
@@ -264,7 +312,10 @@ class SessionStore:
             used = int(state.get("turn_count") or 0)
             if state.get("completed") or used >= max_turns:
                 return None, None
-            updates: dict[str, Any] = {f"{STATE_FIELD}.turn_count": used + 1}
+            updates: dict[str, Any] = {
+                f"{STATE_FIELD}.turn_count": used + 1,
+                f"{STATE_FIELD}.max_turns": max_turns,
+            }
             if used + 1 >= max_turns:
                 updates[f"{STATE_FIELD}.completed"] = True
             return updates, TurnClaim(turn=used + 1, session=session)
@@ -273,6 +324,80 @@ class SessionStore:
 
     async def mark_completed(self) -> None:
         await self.mutate(lambda _: ({f"{STATE_FIELD}.completed": True}, None))
+
+    async def begin_interview(self) -> dict[str, Any]:
+        """Mark the interview live and return the session as it was before.
+
+        A finished interview is left alone, so reconnecting cannot reopen it.
+        """
+        def change(session: dict[str, Any]) -> tuple[dict[str, Any] | None, Any]:
+            finished = (session.get(STATE_FIELD) or {}).get("completed")
+            if finished or session.get("status") in CLOSED_STATUSES:
+                return None, session
+            return {"status": "in_progress", "ended_early": False}, session
+
+        return await self.mutate(change)
+
+    async def end_interview(self) -> None:
+        """Hand a live interview over to evaluation.
+
+        Never overwrites a status set in the meantime, e.g. ``completed`` by an
+        evaluation the browser requested as it closed the socket.
+        """
+        def change(session: dict[str, Any]) -> tuple[dict[str, Any] | None, Any]:
+            # Also updates an earlier hand-over: two sockets can end one session.
+            if session.get("status") not in ("in_progress", "ready_for_evaluation"):
+                return None, None
+            finished = (session.get(STATE_FIELD) or {}).get("completed")
+            struck_out = int(session.get(STRIKES_FIELD) or 0) >= MAX_STRIKES
+            return {
+                "status": "ready_for_evaluation",
+                "ended_early": struck_out or not finished,
+            }, None
+
+        await self.mutate(change)
+
+    async def record_strike(self) -> int:
+        """Add one strike to the stored count and return the new total.
+
+        Counting in Firestore keeps strikes across reconnects and parallel
+        sockets. The strike that reaches the limit also closes the interview.
+        """
+        def change(session: dict[str, Any]) -> tuple[dict[str, Any], int]:
+            count = min(max(int(session.get(STRIKES_FIELD) or 0), 0) + 1, MAX_STRIKES)
+            updates: dict[str, Any] = {STRIKES_FIELD: count}
+            if count >= MAX_STRIKES:
+                updates[f"{STATE_FIELD}.completed"] = True
+            return updates, count
+
+        return await self.mutate(change)
+
+    async def append_transcript(self, entries: list[dict[str, Any]]) -> None:
+        """Append entries in order, exactly once per ``turn_id``.
+
+        ``ArrayUnion`` treats the array as a set and silently drops an entry equal
+        to an earlier one, such as a second "I don't know".
+        """
+        def change(session: dict[str, Any]) -> tuple[dict[str, Any] | None, Any]:
+            transcript = list(session.get(TRANSCRIPT_FIELD) or [])
+            stored = {e.get("turn_id") for e in transcript if isinstance(e, Mapping)}
+            new = [e for e in entries if e["turn_id"] not in stored]
+            return ({TRANSCRIPT_FIELD: transcript + new} if new else None), None
+
+        await self.mutate(change)
+
+    async def save_coding_result(self, result: dict[str, Any]) -> None:
+        """Replace the coding result, and open the interview if it has not started."""
+        def change(session: dict[str, Any]) -> tuple[dict[str, Any], Any]:
+            status = session.get("status")
+            if status in CLOSED_STATUSES:
+                raise SessionClosedError("This interview session is closed.")
+            updates: dict[str, Any] = {"coding_result": result}
+            if status not in ("in_progress", "ready_for_evaluation"):
+                updates["status"] = "pending_interview"
+            return updates, None
+
+        await self.mutate(change)
 
     async def save_hint(self, hint: str, turn: int) -> None:
         def change(session: dict[str, Any]) -> tuple[dict[str, Any] | None, Any]:
@@ -293,7 +418,7 @@ async def initialize_competency_matrix(
 ) -> CompetencyMatrix:
     """Create the session's matrix once; later calls return the stored one.
 
-    ``track`` and ``profile`` default to the session's role and the stored resume
+    ``track`` and ``profile`` default to the session's track and the stored resume
     profile.
     """
     if profile is None:
@@ -303,7 +428,7 @@ async def initialize_competency_matrix(
         if session.get(MATRIX_FIELD):
             return None, CompetencyMatrix.from_session(session)
         matrix = CompetencyMatrix.build(
-            track=track or session.get("targetRole") or "Software Engineer",
+            track=track or session_track(session),
             profile=profile,
             jd_text=jd_text,
         )
@@ -327,6 +452,13 @@ class ModelReply(BaseModel):
     tool_calls: list[ToolCall] = Field(default_factory=list)
 
 
+class TaggedReply(ModelReply):
+    """A reply plus the provider that wrote it. Set by the server and kept out of
+    the schema shown to the model, which must not choose its own judge."""
+
+    provider: str | None = None
+
+
 @dataclass(frozen=True)
 class ModelRequest:
     turn: int
@@ -338,6 +470,10 @@ class ModelRequest:
     tools: list[dict[str, Any]] = field(default_factory=list)
     tool_calls_remaining: int = 0
     tool_results: list[dict[str, Any]] = field(default_factory=list)
+    # Resume background, already gated and wrapped by ``profile_block``.
+    candidate_profile: str | None = None
+    # Why ``OutputGate`` rejected the previous attempt at this same turn.
+    correction: str | None = None
 
 
 TurnModel = Callable[[ModelRequest], Awaitable[ModelReply]]
@@ -346,6 +482,9 @@ ShadowCritic = Callable[[CompetencyMatrix, list[dict[str, str]]], Awaitable[str]
 
 class LLMTurnModel:
     """Default ``TurnModel``: Gemini, then Groq."""
+
+    def __init__(self, provider_timeout: float = 10.0):
+        self._provider_timeout = provider_timeout
 
     async def __call__(self, request: ModelRequest) -> ModelReply:
         context = {
@@ -356,20 +495,26 @@ class LLMTurnModel:
                 c.model_dump(mode="json") for c in request.matrix.competencies
             ],
             "tactical_hint": request.tactical_hint,
+            "candidate_profile": request.candidate_profile,
             "conversation": request.history,
             "candidate_answer": request.candidate_text,
             "tools": request.tools,
             "tool_calls_remaining": request.tool_calls_remaining,
             "tool_results": request.tool_results,
         }
-        return await generate_structured(
-            system=load_prompt(
-                "agentic_interviewer_v1.yaml", "You are an expert technical interviewer."
-            ),
+        if request.correction:
+            context["correction"] = request.correction
+        prompt = load_prompt(
+            "agentic_interviewer_v1.yaml", "You are an expert technical interviewer."
+        )
+        reply, provider = await generate_tagged(
+            system=f"{prompt}\n{UNTRUSTED_DATA_NOTICE}",
             prompt=json.dumps(context, ensure_ascii=False, default=str),
             schema=ModelReply,
             temperature=0.7,
+            provider_timeout=self._provider_timeout,
         )
+        return TaggedReply(**reply.model_dump(), provider=provider)
 
 
 class _CriticHint(BaseModel):
@@ -426,10 +571,26 @@ class TurnResult:
     used_fallback: bool = False
     # Tool calls that ran, successful or not.
     tools_used: tuple[str, ...] = ()
+    # Who wrote the reply; None when it is rule-based.
+    provider: str | None = None
+
+
+@dataclass
+class _TurnProgress:
+    """What has happened so far in one turn, shared by all attempts at a reply."""
+
+    tools_used: list[str] = field(default_factory=list)
+    resolved: bool = False
+    access_error: Exception | None = None
 
 
 class AgentTurnController:
-    """Runs one candidate answer through a bounded reason/act loop."""
+    """Runs one candidate answer through a bounded reason/act loop.
+
+    With a ``leak_detector`` every model reply passes ``OutputGate``. The turn is
+    claimed once, before generation starts, so a retry by the gate costs neither a
+    turn nor extra tool calls.
+    """
 
     def __init__(
         self,
@@ -437,6 +598,8 @@ class AgentTurnController:
         *,
         model: TurnModel | None = None,
         critic: ShadowCritic | None = None,
+        leak_detector: LeakDetector | None = None,
+        candidate_profile: str | None = None,
         max_tool_calls: int = MAX_TOOL_CALLS_PER_TURN,
         max_turns: int = MAX_TURNS,
         turn_timeout: float = 25.0,
@@ -446,6 +609,8 @@ class AgentTurnController:
         self._store = toolbox.store
         self._model = model or LLMTurnModel()
         self._critic = critic
+        self._leak_detector = leak_detector
+        self._candidate_profile = candidate_profile
         self._max_tool_calls = max(0, min(max_tool_calls, MAX_TOOL_CALLS_PER_TURN))
         self._max_turns = max(1, min(max_turns, MAX_TURNS))
         self._turn_timeout = turn_timeout
@@ -482,13 +647,15 @@ class AgentTurnController:
             ),
             candidate_text=candidate_text[:MAX_ANSWER_CHARS],
             tactical_hint=self._fresh_hint(claim),
+            candidate_profile=self._candidate_profile,
         )
 
-        tools_used: list[str] = []
-        reply = ""
+        progress = _TurnProgress(resolved=matrix.resolved)
+        fallback = self._fallback_question(matrix)
+        reply, provider = "", None
         try:
-            reply = await asyncio.wait_for(
-                self._reason_and_act(request, tools_used), self._turn_timeout
+            reply, provider = await asyncio.wait_for(
+                self._generate(request, progress, fallback), self._turn_timeout
             )
         except (SessionAccessError, SessionNotFoundError):
             raise
@@ -498,13 +665,15 @@ class AgentTurnController:
         ended_by_model = COMPLETE_MARKER in reply
         reply = reply.replace(COMPLETE_MARKER, "").strip()
         used_fallback = not reply and not ended_by_model
-        complete = final_turn or ended_by_model
+        complete = final_turn or ended_by_model or progress.resolved
         if complete:
-            reply = f"{reply} {CLOSING_MESSAGE}".strip()
+            # A question nobody can answer any more would only confuse.
+            lead_in = "" if reply.endswith("?") else reply
+            reply = f"{lead_in} {CLOSING_MESSAGE}".strip()
         elif used_fallback:
-            reply = self._fallback_question(matrix)
+            reply = fallback
 
-        if ended_by_model and not final_turn:  # claim_turn already closed a final turn
+        if complete and not final_turn:  # claim_turn already closed a final turn
             await self._store.mark_completed()
         if self._critic and not complete and claim.turn % CRITIC_INTERVAL == 0:
             self._start_critic(request, reply)
@@ -514,19 +683,56 @@ class AgentTurnController:
             turn=claim.turn,
             interview_complete=complete,
             used_fallback=used_fallback,
-            tools_used=tuple(tools_used),
+            tools_used=tuple(progress.tools_used),
+            provider=None if used_fallback else provider,
         )
 
     async def wait_for_critic(self) -> None:
         """Let pending critic work finish, e.g. before closing the socket."""
         await asyncio.gather(*self._critic_tasks)
 
-    async def _reason_and_act(self, request: ModelRequest, tools_used: list[str]) -> str:
+    async def _generate(
+        self, request: ModelRequest, progress: _TurnProgress, fallback: str
+    ) -> tuple[str, str | None]:
+        """Return ``(reply, provider)``, or ``("", None)`` for a rule-based reply."""
+        provider: str | None = None
+
+        async def attempt(hint: str | None) -> str:
+            nonlocal provider
+            try:
+                step = await self._reason_and_act(
+                    replace(request, correction=hint), progress
+                )
+            except (SessionAccessError, SessionNotFoundError) as exc:
+                # OutputGate would turn this into a fallback reply.
+                progress.access_error = exc
+                raise
+            provider = getattr(step, "provider", None)
+            return step.reply
+
+        if self._leak_detector is None:
+            return await attempt(None), provider
+
+        try:
+            gate = OutputGate(self._leak_detector, fallback)
+        except ValueError:  # A competency name that trips the detector.
+            gate = OutputGate(self._leak_detector, GENERIC_QUESTION)
+        verdict = await gate.run(attempt)
+        if progress.access_error:
+            raise progress.access_error
+        if not verdict.allowed:
+            logger.warning("Turn %d reply blocked: %s", request.turn, verdict.reason.value)
+            return "", None
+        return verdict.output, provider
+
+    async def _reason_and_act(
+        self, request: ModelRequest, progress: _TurnProgress
+    ) -> ModelReply:
         results: list[dict[str, Any]] = []
         # Each tool step spends budget, then one step to reply and one spare for a
         # model that still asks for tools after the budget is gone.
         for _ in range(self._max_tool_calls + 2):
-            remaining = self._max_tool_calls - len(tools_used)
+            remaining = self._max_tool_calls - len(progress.tools_used)
             step = await self._model(
                 replace(
                     request,
@@ -536,17 +742,19 @@ class AgentTurnController:
                 )
             )
             if not step.tool_calls or (not remaining and step.reply.strip()):
-                return step.reply
+                return step
             for call in step.tool_calls:
-                if len(tools_used) >= self._max_tool_calls:
+                if len(progress.tools_used) >= self._max_tool_calls:
                     results.append(
                         {"tool": call.name, "error": "Tool budget used up. Reply now."}
                     )
                     break
-                tools_used.append(call.name)
+                progress.tools_used.append(call.name)
                 output = await self._toolbox.execute(call.name, call.arguments)
+                if (output.get("result") or {}).get("all_competencies_settled"):
+                    progress.resolved = True
                 results.append({"tool": call.name, **output})
-        return ""
+        return ModelReply()
 
     @staticmethod
     def _fresh_hint(claim: TurnClaim) -> str | None:
@@ -558,10 +766,7 @@ class AgentTurnController:
     def _fallback_question(matrix: CompetencyMatrix) -> str:
         target = matrix.next_target()
         if target is None:
-            return (
-                "Thanks. Could you walk me through a recent technical challenge "
-                "and how you solved it?"
-            )
+            return GENERIC_QUESTION
         return (
             f"Thanks. Let's talk about {target.name}: could you walk me through a "
             "concrete example of how you would apply it, and the trade-offs involved?"

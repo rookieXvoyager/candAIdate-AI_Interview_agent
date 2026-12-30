@@ -1,7 +1,13 @@
+import asyncio
+import os
+
 import httpx
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
-from google.cloud import firestore
+from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
+
+from app.agents.competency import CLOSED_STATUSES, SessionClosedError, SessionStore
+from app.core.security import get_current_user_uid, load_owned_session
+from app.services.coding_problems import list_questions, load_problem
 
 try:
     from app.core.db import db
@@ -17,8 +23,9 @@ router = APIRouter(tags=["coding"])
 # Judge0 Configuration & Mappings
 # ---------------------------------------------------------------------------
 # Points to the internal Docker service name, not localhost!
-JUDGE0_URL   = "http://judge0-server:2358"
-JUDGE0_TOKEN = "YourSecureToken"   # Must match AUTHN_TOKEN in your judge0.conf
+JUDGE0_URL   = os.getenv("JUDGE0_URL") or "http://judge0-server:2358"
+# Must match AUTHN_TOKEN in your judge0.conf
+JUDGE0_TOKEN = os.getenv("JUDGE0_AUTH_TOKEN") or "YourSecureToken"
 
 HEADERS = {
     "Content-Type":  "application/json",
@@ -44,18 +51,22 @@ CPU_LIMITS = {
     "javascript": 5,
 }
 
-# Request Schemas
+# Submitted code is stored on the session document, which Firestore caps at 1 MiB.
+MAX_CODE_CHARS = 50_000
+
+# Request Schemas. `session_id` is only the client's claim: load_owned_session
+# checks it against the verified token before anything uses it.
 class ExecutionRequest(BaseModel):
-    code: str
+    code: str = Field(max_length=MAX_CODE_CHARS)
     language: str
     question_id: str
-    custom_input: str | None = None
+    custom_input: str | None = Field(default=None, max_length=MAX_CODE_CHARS)
 
 class SubmitRequest(BaseModel):
-    code: str
+    code: str = Field(max_length=MAX_CODE_CHARS)
     language: str
     question_id: str
-    session_id: str | None = "current-session"
+    session_id: str
 
 class CodingSkipRequest(BaseModel):
     session_id: str
@@ -115,33 +126,58 @@ def _parse_judge0(data: dict) -> dict:
         return {"status": "error",   "message": f"Execution failed (status {status_id}):\n{stderr}"}
 
 
+def _require_db():
+    if not db:
+        raise HTTPException(status_code=503, detail="Database not connected.")
+    return db
+
+
+async def _open_session(session_id: str, uid: str) -> SessionStore:
+    """The caller's own session, provided it still accepts code."""
+    context, session = await load_owned_session(_require_db(), session_id, uid)
+    if session.get("status") in CLOSED_STATUSES:
+        raise HTTPException(status_code=409, detail="This interview session is closed.")
+    return SessionStore.for_context(db, context)
+
+
+async def _save_coding_result(store: SessionStore, result: dict) -> None:
+    try:
+        await store.save_coding_result(result)
+    except SessionClosedError as exc:  # Closed while the code was running.
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
 # Route 1 — Fetch Questions
 # ---------------------------------------------------------------------------
 @router.get("/questions")
-async def get_coding_questions():
+async def get_coding_questions(
+    session_id: str | None = None, uid: str = Depends(get_current_user_uid)
+):
+    """
+    The session's own generated problem, if it is ready, then curated ones.
+    Hidden tests and reference solutions are never part of the response.
+    """
+    context, session = None, None
+    if session_id is not None:
+        context, session = await load_owned_session(_require_db(), session_id, uid)
     try:
-        if db:
-            docs = db.collection("coding_bank").limit(3).stream()
-            questions = []
-            for doc in docs:
-                q_data = doc.to_dict()
-                q_data.pop("hidden_test_cases", None)
-                questions.append(q_data)
-            if questions:
-                return questions
-        raise HTTPException(status_code=404, detail="No coding questions found.")
+        questions = await asyncio.to_thread(list_questions, _require_db(), context, session)
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Firestore error: {str(e)}")
+        print(f"🚨 [Coding] Loading questions failed: {type(e).__name__}")
+        raise HTTPException(status_code=500, detail="Could not load coding questions.") from e
+    if not questions:
+        raise HTTPException(status_code=404, detail="No coding questions found.")
+    return questions
 
 
 # ---------------------------------------------------------------------------
 # Route 2 — Run Code (Single Execution for Editor Console)
 # ---------------------------------------------------------------------------
 @router.post("/execute")
-async def execute_code(req: ExecutionRequest):
+async def execute_code(req: ExecutionRequest, uid: str = Depends(get_current_user_uid)):
     if req.language.lower() not in LANGUAGE_IDS:
         raise HTTPException(status_code=400, detail="Unsupported language")
     
@@ -160,42 +196,47 @@ async def execute_code(req: ExecutionRequest):
 # Route 3 — Submit (Evaluate All Hidden Test Cases)
 # ---------------------------------------------------------------------------
 @router.get("/session/{session_id}")
-async def get_coding_session(session_id: str):
-    if not db:
-        raise HTTPException(status_code=503, detail="Database not connected.")
-
-    snapshot = db.collection("sessions").document(session_id).get()
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail="Interview session not found.")
-
-    session = snapshot.to_dict() or {}
+async def get_coding_session(session_id: str, uid: str = Depends(get_current_user_uid)):
+    context, session = await load_owned_session(_require_db(), session_id, uid)
+    result = session.get("coding_result")
+    if isinstance(result, dict) and result.get("verdicts"):
+        # Older sessions stored the hidden tests' expected outputs here.
+        verdicts = [
+            {k: v for k, v in verdict.items() if k != "expected_output"}
+            for verdict in result["verdicts"]
+        ]
+        result = {**result, "verdicts": verdicts}
     return {
-        "session_id": session_id,
+        "session_id": context.session_id,
         "status": session.get("status"),
-        "coding_result": session.get("coding_result"),
+        "coding_result": result,
     }
 
 
 @router.post("/submit")
-async def submit_question(req: SubmitRequest):
-    if not db:
-        return {"status": "error", "message": "Database not connected."}
+async def submit_question(req: SubmitRequest, uid: str = Depends(get_current_user_uid)):
+    store = await _open_session(req.session_id, uid)
+
+    if req.language.lower() not in LANGUAGE_IDS:
+        raise HTTPException(status_code=400, detail="Unsupported language")
 
     try:
-        doc = db.collection("coding_bank").document(req.question_id).get()
+        problem = await asyncio.to_thread(load_problem, db, req.question_id, store.context)
     except Exception as e:
-        return {"status": "error", "message": f"Firestore error: {e}"}
+        print(f"🚨 [submit] Loading the question failed: {type(e).__name__}")
+        return {"status": "error", "message": "The question could not be loaded."}
 
-    if not doc.exists:
+    if problem is None:
         return {"status": "error", "message": "Question not found."}
 
-    hidden_cases = doc.to_dict().get("hidden_test_cases", [])
+    hidden_cases = problem.get("hidden_test_cases", [])
     if not hidden_cases:
         return {"status": "error", "message": "No hidden test cases found."}
 
     passed     = 0
     infra_fail = 0
     total      = len(hidden_cases)
+    # Saved on the session, which the browser can read: no expected outputs.
     verdicts = []
 
     # Use a single AsyncClient session for all requests to avoid TCP overhead
@@ -213,12 +254,12 @@ async def submit_question(req: SubmitRequest):
                         "index": idx,
                         "status": "compilation_error",
                         "stdout": data.get("stdout"),
-                        "expected_output": tc.get("expected_output", ""),
                     })
                     break
 
                 if result["status"] == "success":
-                    stdout   = data.get("stdout", "").strip()
+                    # Judge0 sends null when a program correctly prints nothing.
+                    stdout   = (data.get("stdout") or "").strip()
                     expected = tc.get("expected_output", "").strip()
                     if stdout == expected:
                         passed += 1
@@ -226,7 +267,7 @@ async def submit_question(req: SubmitRequest):
                         print(f"[submit] TC {idx+1}: PASS")
                     else:
                         verdict = "failed"
-                        print(f"[submit] TC {idx+1}: WRONG — got {stdout[:60]!r}, expected {expected[:60]!r}")
+                        print(f"[submit] TC {idx+1}: WRONG")
                 else:
                     verdict = "infra_error"
                     print(f"[submit] TC {idx+1}: {result.get('message', '')[:80]}")
@@ -234,7 +275,6 @@ async def submit_question(req: SubmitRequest):
                     "index": idx,
                     "status": verdict,
                     "stdout": data.get("stdout"),
-                    "expected_output": tc.get("expected_output", ""),
                 })
 
             except Exception as exc:
@@ -244,62 +284,43 @@ async def submit_question(req: SubmitRequest):
                     "index": idx,
                     "status": "infra_error",
                     "stdout": None,
-                    "expected_output": tc.get("expected_output", ""),
                 })
 
     result_payload: dict = {"status": "success", "passed": passed, "total": total}
     if infra_fail:
         result_payload["warning"] = f"{infra_fail} case(s) failed due to sandbox load. Resubmit to retry."
 
-    if db and req.session_id and req.session_id != "current-session":
-        session_ref = db.collection("sessions").document(req.session_id)
-        snapshot = session_ref.get()
-        if snapshot.exists:
-            session_ref.set(
-                {
-                    "status": "pending_interview",
-                    "coding_result": {
-                        "passed": passed,
-                        "total": total,
-                        "warning": result_payload.get("warning"),
-                        "session_id": req.session_id,
-                        "problem": {
-                            "question_id": req.question_id,
-                            "language": req.language,
-                        },
-                        "submitted_code": req.code,
-                        "verdicts": verdicts,
-                        "attempted": True,
-                        "skipped": False,
-                    },
-                    "updatedAt": firestore.SERVER_TIMESTAMP,
-                },
-                merge=True,
-            )
+    await _save_coding_result(
+        store,
+        {
+            "passed": passed,
+            "total": total,
+            "warning": result_payload.get("warning"),
+            "session_id": store.context.session_id,
+            "problem": {
+                "question_id": req.question_id,
+                "language": req.language,
+            },
+            "submitted_code": req.code,
+            "verdicts": verdicts,
+            "attempted": True,
+            "skipped": False,
+        },
+    )
 
     return result_payload
 
 
 @router.post("/skip")
-async def skip_coding(req: CodingSkipRequest):
-    if not db:
-        raise HTTPException(status_code=503, detail="Database not connected.")
-
-    session_ref = db.collection("sessions").document(req.session_id)
-    snapshot = session_ref.get()
-    if not snapshot.exists:
-        raise HTTPException(status_code=404, detail="Interview session not found.")
-
-    session_ref.set(
+async def skip_coding(req: CodingSkipRequest, uid: str = Depends(get_current_user_uid)):
+    store = await _open_session(req.session_id, uid)
+    await _save_coding_result(
+        store,
         {
-            "status": "pending_interview",
-            "coding_result": {
-                "skipped": True,
-                "passed": 0,
-                "total": 0,
-                "session_id": req.session_id,
-            },
+            "skipped": True,
+            "passed": 0,
+            "total": 0,
+            "session_id": store.context.session_id,
         },
-        merge=True,
     )
     return {"status": "success", "skipped": True}

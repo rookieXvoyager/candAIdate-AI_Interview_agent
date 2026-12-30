@@ -5,15 +5,17 @@ session's competency matrix and only along its allowed transitions.
 
 Tools act on the session and user bound to the ``SessionStore`` by the server.
 ``session_id`` and ``uid`` are not tool parameters, and a call that supplies them
-(or any other undeclared argument) is rejected.
+(or any other undeclared argument) is rejected. Everything else goes through
+``ToolCallGate``, which validates strictly and attaches the server's identity.
 """
 import json
 import logging
 from collections import Counter
 from collections.abc import Awaitable, Callable
+from functools import lru_cache
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, create_model
 
 from app.agents.competency import (
     MATRIX_FIELD,
@@ -25,6 +27,7 @@ from app.agents.competency import (
     SessionNotFoundError,
     SessionStore,
 )
+from app.core.guardrails import Reason, ToolArgs, ToolCallGate
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +64,12 @@ class UpdateCompetencyArgs(_Args):
     )
 
 
+@lru_cache(maxsize=None)
+def _gated(args: type[_Args]) -> type[ToolArgs]:
+    """The same arguments with ``ToolArgs``' strict typing and server identity."""
+    return create_model(f"Gated{args.__name__}", __base__=(ToolArgs, args))
+
+
 class SessionToolbox:
     """Validates and runs tool calls for one server-verified session."""
 
@@ -84,6 +93,9 @@ class SessionToolbox:
                 UpdateCompetencyArgs, self.update_competency_state,
             ),
         }
+        self._gate = ToolCallGate(
+            {name: _gated(args) for name, (_, args, _) in self._tools.items()}
+        )
 
     def specs(self) -> list[dict[str, Any]]:
         return [
@@ -98,17 +110,21 @@ class SessionToolbox:
         """
         if name not in self._tools:
             return {"error": f"Unknown tool. Available: {', '.join(self._tools)}"}
-        _, schema, handler = self._tools[name]
+        identity = set(self.store.context.model_dump())
+        if identity & set(arguments):
+            logger.warning("Tool %s was called with an identity argument", name)
+            return {"error": "Invalid arguments: identity is set by the server"}
+        verdict = self._gate.check(name, arguments, self.store.context)
+        if verdict.reason is Reason.INVALID_ARGUMENTS:
+            return {"error": f"Invalid arguments: {verdict.detail}"}
+        if not verdict.allowed:
+            return {"error": "The tool is temporarily unavailable."}
+
+        handler = self._tools[name][2]
         try:
-            args = schema.model_validate(arguments)
-            return {"result": await handler(**args.model_dump())}
+            return {"result": await handler(**verdict.arguments.model_dump(exclude=identity))}
         except (SessionAccessError, SessionNotFoundError):
             raise
-        except ValidationError as exc:
-            problems = "; ".join(
-                f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in exc.errors()
-            )
-            return {"error": f"Invalid arguments: {problems}"}
         except InvalidTransitionError as exc:
             return {"error": str(exc)}
         except Exception as exc:  # noqa: BLE001 - keep internals away from the model
@@ -123,8 +139,8 @@ class SessionToolbox:
             return {"available": False, "reason": "The candidate skipped the coding round."}
         problem = result.get("problem") or {}
         code = str(result.get("submitted_code") or "")
-        # Counts only: verdicts also hold the hidden tests' expected outputs, which
-        # the interviewer could otherwise repeat to the candidate.
+        # Counts only: verdicts of older sessions also hold the hidden tests' expected
+        # outputs, which the interviewer could otherwise repeat to the candidate.
         verdicts = Counter(
             v.get("status", "unknown") for v in result.get("verdicts") or []
         )
@@ -176,7 +192,7 @@ class SessionToolbox:
         profile = await self.store.load_profile()
         projects = profile.get("projects") or []
         if not projects:
-            # ParsedProfile has no `projects` yet, so offer what the resume does have.
+            # Profiles parsed before projects were extracted, or a resume without any.
             return {
                 "available": False,
                 "reason": "No project details are stored for this resume.",
@@ -202,9 +218,9 @@ class SessionToolbox:
                 evidence=evidence,
                 turn=int((session.get(STATE_FIELD) or {}).get("turn_count") or 0),
             )
-            return (
-                {MATRIX_FIELD: matrix.model_dump(mode="json")},
-                {"competency": item.name, "state": item.state.value},
-            )
+            result: dict[str, Any] = {"competency": item.name, "state": item.state.value}
+            if matrix.resolved:
+                result["all_competencies_settled"] = True
+            return {MATRIX_FIELD: matrix.model_dump(mode="json")}, result
 
         return await self.store.mutate(change)

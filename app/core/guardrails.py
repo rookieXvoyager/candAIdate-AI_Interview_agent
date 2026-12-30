@@ -48,6 +48,9 @@ logger = logging.getLogger(__name__)
 MAX_TURN_CHARS = 1500
 MAX_STRIKES = 3
 TOPICAL_CHECK_TIMEOUT_SECONDS = 3.0
+MAX_PROFILE_TEXT_CHARS = 1000
+MAX_PROFILE_LIST_ITEMS = 50
+MAX_PROFILE_DEPTH = 5
 PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 # Add to any system prompt whose user content went through ArtifactGate.
@@ -344,6 +347,91 @@ class ArtifactGate:
         )
 
 
+# A stored profile was extracted from a resume by an LLM, came back through the
+# browser and sits in Firestore, so it is as untrusted as the upload itself.
+
+_DROPPED = object()
+
+
+def _gate_value(value: Any, depth: int = 0) -> Any:
+    if value is None or isinstance(value, (bool, int, float)):
+        return value
+    if isinstance(value, str):
+        if detect_injection(value, artifact=True):
+            return _DROPPED
+        clean = " ".join(strip_hidden_text(value).text.split())
+        return clean[:MAX_PROFILE_TEXT_CHARS]
+    if depth >= MAX_PROFILE_DEPTH:
+        return _DROPPED
+    if isinstance(value, (list, tuple)):
+        items = [
+            clean
+            for clean in (_gate_value(v, depth + 1) for v in value[:MAX_PROFILE_LIST_ITEMS])
+            if clean is not _DROPPED and clean != ""
+        ]
+        # An instruction can also be spread over neighbouring items.
+        joined = " ".join(item for item in items if isinstance(item, str))
+        return _DROPPED if detect_injection(joined, artifact=True) else items
+    if isinstance(value, dict):
+        gated = {}
+        for key, item in value.items():
+            clean = _gate_value(item, depth + 1)
+            if (
+                clean is not _DROPPED
+                and isinstance(key, str)
+                and not detect_injection(key, artifact=True)
+            ):
+                gated[key] = clean
+        return gated
+    return _DROPPED
+
+
+def gate_profile(profile: Any) -> dict:
+    """Return ``profile`` without hidden text or any value that tries to instruct
+    a model. One bad value does not cost the candidate the rest of the profile.
+    Fails closed: an unexpected error returns an empty profile."""
+    try:
+        gated = _gate_value(profile)
+        return gated if isinstance(gated, dict) else {}
+    except Exception as exc:  # noqa: BLE001 - fail closed
+        _log_policy_error(Gate.ARTIFACT, exc)
+        return {}
+
+
+def gate_label(value: Any, default: str, max_chars: int = 120) -> str:
+    """One short profile value, such as a name or role, or ``default``."""
+    clean = gate_profile({"value": value}).get("value")
+    clean = clean[:max_chars].strip() if isinstance(clean, str) else ""
+    return clean or default
+
+
+def profile_block(profile: Any) -> Optional[str]:
+    """The candidate's background as a delimited block for *user* content.
+
+    ``None`` when there is nothing to say or the combined text is not safe.
+    """
+    gated = gate_profile(profile)
+    projects = gated.get("projects")
+    names = [
+        project.get("name") if isinstance(project, dict) else project
+        for project in (projects if isinstance(projects, list) else [])
+    ]
+    lines = []
+    for label, value in (
+        ("Name", gated.get("candidate_name")),
+        ("Experience level", gated.get("experience_level")),
+        ("Primary domain", gated.get("primary_domain")),
+        ("Core skills", gated.get("core_skills")),
+        ("Projects", names),
+    ):
+        if isinstance(value, list):
+            value = ", ".join(item for item in value if isinstance(item, str))
+        if isinstance(value, str) and value:
+            lines.append(f"{label}: {value}")
+    verdict = ArtifactGate().check("\n".join(lines), ArtifactKind.RESUME)
+    return verdict.sanitized_text if verdict.allowed else None
+
+
 # --------------------------------------------------------------------------
 # 3. Tool-call gate
 # --------------------------------------------------------------------------
@@ -478,7 +566,7 @@ class LeakDetector:
     contains the candidate's own background, which the model may repeat.
     """
 
-    # Scaffolding InterviewerAgent adds around the YAML prompt, and our tags.
+    # Scaffolding around the prompts, and our delimiter tags.
     DEFAULT_MARKERS = (
         "current interview context",
         "untrusted_resume_data",
@@ -585,9 +673,8 @@ class OutputGate:
     ``schema`` is the Pydantic model for structured output, or ``None`` for a
     plain-text reply. ``fallback`` must be of that same type.
 
-    ``generate`` must not count as a candidate turn: wrapping
-    ``InterviewerAgent.generate_response`` directly would advance its
-    seven-answer cap once more on a retry.
+    ``generate`` may run twice, so it must not count a candidate turn.
+    ``AgentTurnController`` claims the turn first and wraps only the generation.
     """
 
     MAX_ATTEMPTS = 2

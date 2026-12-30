@@ -1,3 +1,4 @@
+import asyncio
 import os
 import docx
 import yaml
@@ -9,6 +10,13 @@ from google import genai
 from google.genai import types 
 from app.core.config import settings
 from app.agents._gemini import generate_with_fallback
+from app.core.guardrails import UNTRUSTED_DATA_NOTICE, ArtifactGate
+from app.core.sanitizers import ArtifactKind
+
+class ResumeProject(BaseModel):
+    name: str = Field(description="Project name as written on the resume.")
+    description: str = Field(default_factory=str, description="What the candidate built, in one or two sentences.")
+    technologies: List[str] = Field(default_factory=list, description="Technologies used in the project.")
 
 class ParsedProfile(BaseModel):
     # --- NEW: Give Gemini an escape hatch ---
@@ -20,19 +28,27 @@ class ParsedProfile(BaseModel):
     primary_domain: str = Field(description="Primary focus area, e.g., 'Backend', 'Frontend', 'Fullstack', 'Data Science'.")
     matched_competencies: List[str] = Field(description="Skills that the candidate possesses which perfectly match the JD requirements.")
     missing_gap_skills: List[str] = Field(description="Key technical skills or requirements requested in the JD that are missing from the resume.")
+    # Optional: profiles stored before projects were extracted do not have it.
+    projects: List[ResumeProject] = Field(default_factory=list, description="Projects described in the resume, at most 6. Empty if there are none.")
 
-async def parse_resume_and_jd(resume_bytes: bytes, file_ext: str, jd_text: str) -> ParsedProfile:
-    """
-    Extracts text from a resume (PDF, DOCX or TXT), loads the versioned system instructions,
-    and prompts Gemini to return a validated, structured user profile.
-    """
-    
-    # 🔒 SECURE: Restored environment variable usage to prevent key leaks
-    if not settings.GEMINI_API_KEY:
-        raise ValueError("GEMINI_API_KEY is missing from configuration.")
-        
-    client = genai.Client(api_key=settings.GEMINI_API_KEY)
-    
+class _ProfileRequest(ParsedProfile):
+    """What Gemini is asked for: here the project list is required, so that the
+    model does not leave it out."""
+    projects: List[ResumeProject] = Field(description=ParsedProfile.model_fields["projects"].description)
+
+class ArtifactRejectedError(ValueError):
+    """An upload was blocked by ``ArtifactGate``. The message is safe to show."""
+
+def gate_upload(text: str, kind: ArtifactKind) -> str:
+    """Return the upload cleaned and wrapped as untrusted data, or raise."""
+    verdict = ArtifactGate().check(text, kind)
+    if not verdict.allowed:
+        print(f"🛡️ [ArtifactGate] {kind.value} blocked: {verdict.reason.value} {verdict.matched_rules}")
+        raise ArtifactRejectedError(verdict.redirect_message)
+    return verdict.sanitized_text
+
+def extract_resume_text(resume_bytes: bytes, file_ext: str) -> str:
+    """Extract the text of a PDF, DOCX or TXT resume."""
     resume_text = ""
     try:
         if file_ext == ".pdf":
@@ -58,6 +74,22 @@ async def parse_resume_and_jd(resume_bytes: bytes, file_ext: str, jd_text: str) 
     # --- NEW: Stop the process if extraction yielded nothing (e.g., Scanned PDF) ---
     if not resume_text.strip():
         raise ValueError("Could not extract any readable text from the document. If this is a PDF, ensure it is text-based and not a scanned image.")
+    return resume_text
+
+async def parse_resume_and_jd(resume_bytes: bytes, file_ext: str, jd_text: str) -> ParsedProfile:
+    """
+    Extracts and gates the resume and JD text, loads the versioned system instructions,
+    and prompts Gemini to return a validated, structured user profile.
+    """
+
+    # 🔒 SECURE: Restored environment variable usage to prevent key leaks
+    if not settings.GEMINI_API_KEY:
+        raise ValueError("GEMINI_API_KEY is missing from configuration.")
+
+    resume_text = await asyncio.to_thread(extract_resume_text, resume_bytes, file_ext)
+    safe_resume = gate_upload(resume_text, ArtifactKind.RESUME)
+    safe_jd = gate_upload(jd_text, ArtifactKind.JD)
+    client = genai.Client(api_key=settings.GEMINI_API_KEY)
 
     prompt_path = os.path.join(os.path.dirname(__file__), "..", "prompts", "parser_v1.yaml")
     try:
@@ -67,27 +99,19 @@ async def parse_resume_and_jd(resume_bytes: bytes, file_ext: str, jd_text: str) 
     except FileNotFoundError:
         system_instruction = "You are an expert technical recruiter."
 
-    user_prompt = f"""
-    RESUME TEXT:
-    \"\"\"
-    {resume_text}
-    \"\"\"
-
-    TARGET JOB DESCRIPTION:
-    \"\"\"
-    {jd_text}
-    \"\"\"
-    """
+    user_prompt = f"RESUME TEXT:\n{safe_resume}\n\nTARGET JOB DESCRIPTION:\n{safe_jd}"
     
     # Generate content, falling back across models if rate-limited
-    response = generate_with_fallback(
+    # (in a thread, so that live interviews keep running meanwhile)
+    response = await asyncio.to_thread(
+        generate_with_fallback,
         client,
         models=settings.resolved_models,
         contents=user_prompt,
         config=types.GenerateContentConfig(
             response_mime_type="application/json",
-            response_schema=ParsedProfile,
-            system_instruction=system_instruction
+            response_schema=_ProfileRequest,
+            system_instruction=f"{system_instruction}\n{UNTRUSTED_DATA_NOTICE}"
         )
     )
     

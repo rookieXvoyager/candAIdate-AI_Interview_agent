@@ -12,3 +12,4 @@ system_instruction: |
   4. Classify the primary engineering domain (e.g., Backend, Frontend, Fullstack, Data Science, DevOps).
   5. Cross-reference the resume skills with the target Job Description to identify matched competencies.
   6. Highlight missing gap skills that the JD requires but the resume lacks.
+  7. List the concrete projects described in the resume (at most 6). For each one give its name, a one or two sentence description of what the candidate built, and the technologies used. Use only what the resume says, and return an empty list when it describes no projects.
