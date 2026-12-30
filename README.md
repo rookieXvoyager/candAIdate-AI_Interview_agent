@@ -29,7 +29,16 @@ pending_assessment -> pending_coding -> pending_interview -> completed
 - Google, GitHub, and Microsoft popup-first OAuth.
 - `Cross-Origin-Opener-Policy: same-origin-allow-popups`.
 - Popup cancellation, focus recovery, and unauthorized-domain guidance.
-- Firebase JWT is sent to FastAPI REST endpoints and WebSocket connections.
+- Every REST endpoint and the interview WebSocket require a Firebase JWT, and only
+  the owner may use a session. The `uid` always comes from the verified token, never
+  from a request body or an LLM tool call.
+
+### Preparation Tracks
+
+- The track selected on `/prep-path` is sent with `generate-mcq` as `track_id`.
+- The server looks it up in `app/core/tracks.py`. It shapes the session's competency
+  matrix and a self-verified coding problem, which is generated in the background
+  while the candidate takes the quiz.
 
 ### Resumable Sessions
 
@@ -48,11 +57,13 @@ pending_assessment -> pending_coding -> pending_interview -> completed
 - Partially answered or entirely unanswered quizzes can be submitted.
 - Unanswered answers are stored as `null` and score `0`.
 - Unanswered questions are labeled `"unanswered"` in the breakdown.
-- Submitting advances the session to `pending_coding`.
+- Submitting advances the session to `pending_coding`. The first grading is final.
 
 ### Coding Assessment
 
 - Judge0 CE executes code for configured languages.
+- The session's generated problem comes first, followed by problems from
+  `coding_bank`. Hidden tests and reference solutions never leave the server.
 - Hidden test cases produce pass/fail/verdict artifacts.
 - Submitted code, problem metadata, and verdicts persist in Firestore.
 - The coding page supports refresh recovery and an explicit skip action.
@@ -66,8 +77,11 @@ pending_assessment -> pending_coding -> pending_interview -> completed
 - Transcriptions populate an editable textarea; they are never auto-sent.
 - Chrome recognition auto-stop is recovered automatically.
 - `Enter` sends; `Shift+Enter` adds a newline.
-- The interviewer appends `[INTERVIEW_COMPLETE]` and a server-side 7-answer
-  safeguard closes the session and redirects to feedback.
+- The interview ends after 10 answers at most, or earlier once every competency is
+  verified or a known gap. The count is kept in Firestore.
+- A dropped connection can be resumed: turns, transcript and warnings are restored.
+- Prompt injection and off-topic messages are refused and cost a strike. The third
+  strike ends the interview; reconnecting does not clear strikes.
 
 ### Holistic Evaluation
 
@@ -91,6 +105,8 @@ The Feedback dashboard uses Recharts to show:
 - Total 100-point score contribution disc
 - MCQ, Coding, and Live Interview contributions
 - Section-wise strengths and improvements
+- Four interview criteria scored 0-3, with evidence that links to the cited
+  transcript turn, code line, test or MCQ answer
 - Final verdict, executive summary, priority improvements, and next steps
 
 Empty transcripts, LLM failures, completed-session repeats, and legacy reports
@@ -120,8 +136,10 @@ remain fallback-safe.
 
 - Parser
 - Assessor
-- Interviewer
-- Coach
+- Interviewer (competency matrix, four server-scoped tools, shadow critic)
+- Topic classifier
+- Coding problem author and verifier
+- Evaluation judge
 - Sample Job Description generator
 
 ### Infrastructure
@@ -149,7 +167,7 @@ remain fallback-safe.
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/v1/coding/questions` | Fetch coding problems |
+| `GET` | `/api/v1/coding/questions?session_id={session_id}` | Fetch coding problems, the session's own first |
 | `GET` | `/api/v1/coding/session/{session_id}` | Restore coding session state |
 | `POST` | `/api/v1/coding/execute` | Run code with custom input |
 | `POST` | `/api/v1/coding/submit` | Evaluate hidden test cases and persist coding result |
@@ -174,9 +192,15 @@ Receive interviewer completion:
   "type": "ai_message",
   "content": "Closing message",
   "text": "Closing message",
-  "interview_complete": true
+  "interview_complete": true,
+  "retry": false
 }
 ```
+
+A refused message also carries
+`"guardrail": {"reason": "off_topic", "strikes": 1, "max_strikes": 3}`. `retry` means
+the answer was not taken and can be sent again. The socket closes with code `1008`
+when the token is missing or invalid, or the session is not the caller's.
 
 ### Evaluation
 
@@ -185,7 +209,8 @@ Receive interviewer completion:
 | `POST` | `/api/v1/evaluate/{session_id}` | Create or return an idempotent holistic evaluation |
 
 The response contains `overall_score`, `score_breakdown`,
-`section_feedback`, `overall_feedback`, and legacy top-level
+`section_feedback`, `overall_feedback`, `criteria`, `session_records` (what the
+evidence ids refer to; not stored with the report), and legacy top-level
 `strengths`, `weaknesses`, and `detailed_feedback`.
 
 ## Local Development
@@ -208,6 +233,8 @@ GEMINI_FALLBACK_MODELS=gemini-3.1-flash-lite
 GROQ_API_KEY=
 GROQ_API_BASE=https://api.groq.com/openai/v1
 GROQ_MODEL=openai/gpt-oss-120b
+TOPIC_CLASSIFIER_ENABLED=true
+AUTO_EVALUATE_DELAY_SECONDS=30
 VITE_API_URL=http://localhost
 VITE_FIREBASE_API_KEY=
 VITE_FIREBASE_AUTH_DOMAIN=
@@ -512,13 +539,15 @@ Stop it with `Ctrl+C`.
 ## Project Verification
 
 ```bash
-cd frontend
-npm run build
-
-cd ..
-python3 -m compileall -q app
+pytest -q
 docker compose config --quiet
+
+cd frontend
+npm ci
+npm run build
 ```
+
+`.github/workflows/ci.yml` runs the tests and the build on every push and pull request.
 
 ### Evaluation judge
 
