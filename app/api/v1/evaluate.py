@@ -4,19 +4,24 @@ import uuid
 from fastapi import APIRouter, HTTPException
 from google.cloud import firestore
 
-from app.agents.coach import CoachingAgent
 from app.core.db import db
+from app.evaluation.judge import (
+    EvaluationJudge,
+    JudgeResult,
+    resolve_interviewer_provider,
+)
+from app.evaluation.schemas import CRITERIA, MAX_CRITERION_SCORE
+from app.evaluation.validator import (
+    SessionPayload,
+    applicable_criteria,
+    clamp_score as _clamp_score,
+    compute_interview_score,
+    compute_weighted_score,
+)
 
 
 router = APIRouter()
-coach_agent = CoachingAgent()
-
-
-def _clamp_score(value) -> int:
-    try:
-        return max(0, min(100, int(round(float(value)))))
-    except (TypeError, ValueError):
-        return 0
+judge = EvaluationJudge()
 
 
 def fallback_overall_feedback(
@@ -175,36 +180,110 @@ def build_section_scores(session_data: dict) -> tuple[dict, bool]:
     return scores, coding_present
 
 
-def build_score_breakdown(
+def apply_scores(
+    eval_dict: dict,
+    section_scores: dict,
+    coding_present: bool,
+) -> None:
+    """Write the deterministic overall score and breakdown into a report."""
+    overall_score, breakdown = compute_weighted_score(
+        *(section_scores[key]["raw_score"] for key in ("mcq", "coding", "interview")),
+        coding_present=coding_present,
+    )
+    for key, item in breakdown.items():
+        item["attempted"] = bool(section_scores[key]["attempted"])
+    eval_dict["score"] = overall_score
+    eval_dict["overall_score"] = overall_score
+    eval_dict["score_breakdown"] = breakdown
+
+
+def _verdict(overall_score: int) -> str:
+    if overall_score >= 75:
+        return "Strong readiness"
+    if overall_score >= 50:
+        return "Partially ready"
+    return "Needs more practice"
+
+
+def build_judged_report(
+    result: JudgeResult,
+    payload: SessionPayload,
     section_scores: dict,
     coding_present: bool,
 ) -> dict:
-    if coding_present:
-        weights = {"mcq": 25, "coding": 35, "interview": 40}
-    else:
-        weights = {"mcq": 40, "coding": 0, "interview": 60}
+    """Combine a validated judge result with deterministic scores."""
+    evaluation = result.evaluation
+    feedback = evaluation.feedback
+    applicable = applicable_criteria(payload)
 
-    breakdown = {}
-    for key in ("mcq", "coding", "interview"):
-        if key == "coding" and not coding_present:
-            continue
-        raw_score = _clamp_score(section_scores[key]["raw_score"])
-        weight = weights[key]
-        contribution = round(raw_score * weight / 100)
-        labels = {
-            "mcq": "MCQs",
-            "coding": "Coding",
-            "interview": "Live Interview",
+    interview_score = compute_interview_score(evaluation, payload)
+    section_scores["interview"] = {"raw_score": interview_score, "attempted": True}
+
+    criteria = {}
+    # Show each criterion's rationale in the existing strengths/improvements lists.
+    interview_strengths, interview_improvements = [], []
+    for name in CRITERIA:
+        criterion = getattr(evaluation.criteria, name)
+        criteria[name] = {
+            **criterion.model_dump(exclude_none=True),
+            "applicable": name in applicable,
         }
-        breakdown[key] = {
-            "key": key,
-            "label": labels[key],
-            "raw_score": raw_score,
-            "weight_percent": weight,
-            "weighted_contribution": contribution,
-            "attempted": bool(section_scores[key]["attempted"]),
+        if name in applicable:
+            line = (
+                f"{name.replace('_', ' ').capitalize()} "
+                f"({criterion.score}/{MAX_CRITERION_SCORE}): {criterion.reasoning}"
+            )
+            if criterion.score >= 2:
+                interview_strengths.append(line)
+            else:
+                interview_improvements.append(line)
+
+    section_feedback = {
+        "mcq": {
+            "score": section_scores["mcq"]["raw_score"],
+            **feedback.mcq.model_dump(),
+        },
+        "interview": {
+            "score": interview_score,
+            "summary": feedback.interview.summary,
+            "strengths": interview_strengths + feedback.interview.strengths,
+            "improvements": interview_improvements + feedback.interview.improvements,
+        },
+    }
+    if coding_present:
+        coding = feedback.coding.model_dump() if feedback.coding else {
+            "summary": "Coding performance based on Judge0 test-case results.",
+            "strengths": [],
+            "improvements": [],
         }
-    return breakdown
+        section_feedback["coding"] = {
+            "score": section_scores["coding"]["raw_score"],
+            **coding,
+        }
+
+    report = {
+        "strengths": feedback.key_strengths,
+        "weaknesses": feedback.priority_improvements,
+        "detailed_feedback": feedback.executive_summary,
+        "section_feedback": section_feedback,
+        "criteria": criteria,
+        "judge": {
+            "provider": result.provider,
+            "interviewer_provider": result.interviewer_provider,
+            "cross_family": result.cross_family,
+            "rejected_attempts": len(result.rejections),
+        },
+        "metrics": [],
+    }
+    apply_scores(report, section_scores, coding_present)
+    report["overall_feedback"] = {
+        "verdict": _verdict(report["overall_score"]),
+        "executive_summary": feedback.executive_summary,
+        "key_strengths": feedback.key_strengths,
+        "priority_improvements": feedback.priority_improvements,
+        "next_steps": feedback.next_steps,
+    }
+    return report
 
 
 async def save_evaluation_report(session_id: str, evaluation_data: dict) -> str:
@@ -233,6 +312,8 @@ async def save_evaluation_report(session_id: str, evaluation_data: dict) -> str:
             evaluation_data.get("candidate_answer_count", 0)
         ),
         "metrics": evaluation_data.get("metrics") or [],
+        "criteria": evaluation_data.get("criteria") or {},
+        "judge": evaluation_data.get("judge") or {},
         "createdAt": firestore.SERVER_TIMESTAMP,
     }
     batch.set(eval_ref, eval_ref_data)
@@ -321,18 +402,10 @@ async def evaluate_interview_session(session_id: str):
                 }
 
     target_role = session_data.get("targetRole", "Software Engineer")
-    transcript_list = session_data.get("transcript") or []
-    if not isinstance(transcript_list, list):
-        transcript_list = []
-
-    candidate_turns = [
-        message
-        for message in transcript_list
-        if isinstance(message, dict)
-        and str(message.get("speaker", "")).lower() == "candidate"
-        and str(message.get("text", "")).strip()
-    ]
-    candidate_answer_count = len(candidate_turns)
+    payload = SessionPayload.from_session(session_data)
+    candidate_answer_count = sum(
+        turn["speaker"] == "candidate" for turn in payload.turns.values()
+    )
 
     section_scores, coding_present = build_section_scores(session_data)
 
@@ -344,20 +417,7 @@ async def evaluate_interview_session(session_id: str):
             coding_score=section_scores["coding"]["raw_score"],
             coding_present=coding_present,
         )
-        score_breakdown = build_score_breakdown(section_scores, coding_present)
-        section_scores["interview"]["raw_score"] = 0
-        section_scores["interview"]["attempted"] = False
-        score_breakdown = build_score_breakdown(section_scores, coding_present)
-        eval_dict["score_breakdown"] = score_breakdown
-        eval_dict["overall_score"] = _clamp_score(
-            sum(item["weighted_contribution"] for item in score_breakdown.values())
-        )
-        eval_dict["score"] = eval_dict["overall_score"]
-        eval_dict["section_feedback"]["interview"]["score"] = 0
-        if coding_present:
-            eval_dict["section_feedback"]["coding"]["score"] = (
-                section_scores["coding"]["raw_score"]
-            )
+        apply_scores(eval_dict, section_scores, coding_present)
         evaluation_id = await save_evaluation_report(session_id, eval_dict)
         return {
             "status": "success",
@@ -366,110 +426,20 @@ async def evaluate_interview_session(session_id: str):
             "fallback": True,
         }
 
-    formatted_transcript = "\n".join(
-        [
-            f"{message.get('speaker', 'Unknown')}:"
-            f"{message.get('text', '')}"
-            for message in transcript_list
-            if isinstance(message, dict)
-        ]
-    )
-
     try:
-        evaluation_result = await asyncio.to_thread(
-            coach_agent.evaluate_interview,
+        result = await asyncio.to_thread(
+            judge.evaluate,
             target_role,
-            formatted_transcript,
-            {
-                "mcq": section_scores["mcq"],
-                "coding_present": coding_present,
-                "coding": section_scores["coding"],
-                "candidate_answer_count": candidate_answer_count,
-            },
+            payload,
+            resolve_interviewer_provider(session_data),
         )
-        eval_dict = evaluation_result.model_dump()
-        interview_score = _clamp_score(
-            eval_dict.get("score", eval_dict.get("overall_score", 0))
-        )
-        section_scores["interview"]["raw_score"] = interview_score
-        section_scores["interview"]["attempted"] = True
-
-        score_breakdown = build_score_breakdown(section_scores, coding_present)
-        overall_score = _clamp_score(
-            sum(item["weighted_contribution"] for item in score_breakdown.values())
-        )
-
-        section_feedback = eval_dict.get("section_feedback") or {}
-        section_feedback["mcq"] = {
-            "score": section_scores["mcq"]["raw_score"],
-            "summary": (
-                section_feedback.get("mcq", {}).get("summary")
-                or "MCQ performance based on submitted answers."
-            ),
-            "strengths": section_feedback.get("mcq", {}).get("strengths") or [],
-            "improvements": (
-                section_feedback.get("mcq", {}).get("improvements") or []
-            ),
-        }
-        section_feedback["interview"] = {
-            "score": interview_score,
-            "summary": (
-                section_feedback.get("interview", {}).get("summary")
-                or "Live interview performance based on candidate answers."
-            ),
-            "strengths": (
-                section_feedback.get("interview", {}).get("strengths") or []
-            ),
-            "improvements": (
-                section_feedback.get("interview", {}).get("improvements") or []
-            ),
-        }
-        if coding_present:
-            section_feedback["coding"] = {
-                "score": section_scores["coding"]["raw_score"],
-                "summary": (
-                    section_feedback.get("coding", {}).get("summary")
-                    or "Coding performance based on Judge0 test-case results."
-                ),
-                "strengths": (
-                    section_feedback.get("coding", {}).get("strengths") or []
-                ),
-                "improvements": (
-                    section_feedback.get("coding", {}).get("improvements") or []
-                ),
-            }
-
-        overall_feedback = eval_dict.get("overall_feedback") or {}
-        overall_feedback = {
-            "verdict": overall_feedback.get("verdict")
-            or ("Strong readiness" if overall_score >= 75 else "Needs more practice"),
-            "executive_summary": (
-                overall_feedback.get("executive_summary")
-                or "The assessment combined MCQ, coding, and interview performance."
-            ),
-            "key_strengths": overall_feedback.get("key_strengths") or [],
-            "priority_improvements": (
-                overall_feedback.get("priority_improvements") or []
-            ),
-            "next_steps": overall_feedback.get("next_steps") or [],
-        }
-
-        eval_dict["score"] = overall_score
-        eval_dict["overall_score"] = overall_score
-        eval_dict["score_breakdown"] = score_breakdown
-        eval_dict["section_feedback"] = section_feedback
-        eval_dict["overall_feedback"] = overall_feedback
-        eval_dict["strengths"] = eval_dict.get("strengths") or []
-        eval_dict["weaknesses"] = eval_dict.get("weaknesses") or []
-        eval_dict["detailed_feedback"] = (
-            eval_dict.get("detailed_feedback")
-            or overall_feedback["executive_summary"]
+        eval_dict = build_judged_report(
+            result, payload, section_scores, coding_present
         )
         eval_dict["ended_early"] = bool(
             session_data.get("ended_early", False)
         )
         eval_dict["candidate_answer_count"] = candidate_answer_count
-        eval_dict["metrics"] = eval_dict.get("metrics") or []
 
         evaluation_id = await save_evaluation_report(session_id, eval_dict)
         return {
@@ -487,12 +457,17 @@ async def evaluate_interview_session(session_id: str):
             coding_score=section_scores["coding"]["raw_score"],
             coding_present=coding_present,
         )
-        score_breakdown = build_score_breakdown(section_scores, coding_present)
-        eval_dict["score_breakdown"] = score_breakdown
-        eval_dict["overall_score"] = _clamp_score(
-            sum(item["weighted_contribution"] for item in score_breakdown.values())
+        # The answers exist but could not be graded: say so instead of blaming
+        # the candidate for the missing interview score.
+        notice = (
+            "Your interview answers could not be graded automatically, so the "
+            "interview section contributes 0 points to this score."
         )
-        eval_dict["score"] = eval_dict["overall_score"]
+        eval_dict["detailed_feedback"] = notice
+        eval_dict["overall_feedback"]["executive_summary"] = notice
+        eval_dict["section_feedback"]["interview"]["summary"] = notice
+        section_scores["interview"] = {"raw_score": 0, "attempted": False}
+        apply_scores(eval_dict, section_scores, coding_present)
         evaluation_id = await save_evaluation_report(session_id, eval_dict)
         return {
             "status": "success",
