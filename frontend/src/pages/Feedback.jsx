@@ -8,9 +8,12 @@ import {
   Cell,
   Tooltip,
 } from "recharts";
+import { useAuth } from "../context/AuthContext";
 import { useInterview } from "../context/InterviewContext";
-import { API_BASE } from "../lib/api";
+import { apiRequest } from "../lib/api";
+import { formatPoints } from "../lib/evidence";
 import AppShell from "../components/AppShell";
+import CriteriaReport from "../components/CriteriaReport";
 
 // --- Loading skeleton: "Generating your AI Interview Scorecard…" ---
 function SkeletonCard() {
@@ -117,9 +120,11 @@ function ScoreContributionDisc({ overallScore, breakdown }) {
       key,
     };
   });
+  // From the exact contributions: the overall score is rounded.
+  const contributed = chartData.reduce((sum, item) => sum + item.value, 0);
   chartData.push({
     name: "Unscored / Remaining",
-    value: Math.max(0, 100 - safeOverall),
+    value: Math.max(0, 100 - (contributed || safeOverall)),
     key: "remaining",
   });
 
@@ -153,7 +158,7 @@ function ScoreContributionDisc({ overallScore, breakdown }) {
               ))}
             </Pie>
             <Tooltip
-              formatter={(value, name) => [`${value} pts`, name]}
+              formatter={(value, name) => [`${formatPoints(value)} pts`, name]}
               contentStyle={{
                 background: "#0f172a",
                 border: "1px solid #334155",
@@ -195,12 +200,12 @@ function ScoreContributionDisc({ overallScore, breakdown }) {
                     {item.label || labels[key]}
                   </p>
                   <p className="text-xs text-slate-500">
-                    {raw}% × {weight}% = +{contribution} pts
+                    {raw}% × {weight}% = +{formatPoints(contribution)} pts
                   </p>
                 </div>
               </div>
               <span className="text-lg font-bold text-white">
-                +{contribution}
+                +{formatPoints(contribution)}
               </span>
             </div>
           );
@@ -270,6 +275,7 @@ function FeedbackList({ title, items, tone = "green" }) {
 }
 
 export default function Feedback() {
+  const { getToken } = useAuth();
   const { sessionId, quizScore, evaluation, setEvaluation } = useInterview();
   const navigate = useNavigate();
 
@@ -287,14 +293,11 @@ export default function Feedback() {
 
     (async () => {
       try {
-        const res = await fetch(`${API_BASE}/api/v1/evaluate/${sessionId}`, {
-          method: "POST",
-        });
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          throw new Error(data.detail || `Request failed (${res.status}).`);
-        }
-        const json = await res.json();
+        const json = await apiRequest(
+          getToken,
+          `/api/v1/evaluate/${encodeURIComponent(sessionId)}`,
+          { method: "POST" }
+        );
         setEvaluation(json.data);
       } catch (err) {
         setError(err.message || "Could not generate your scorecard.");
@@ -302,11 +305,11 @@ export default function Feedback() {
         setLoading(false);
       }
     })();
-  }, [sessionId, evaluation, setEvaluation, navigate]);
+  }, [sessionId, evaluation, setEvaluation, navigate, getToken]);
 
   if (loading) {
     return (
-      <AppShell step={5}>
+      <AppShell step={6}>
         <SkeletonCard />
       </AppShell>
     );
@@ -314,7 +317,7 @@ export default function Feedback() {
 
   if (error) {
     return (
-      <AppShell step={5}>
+      <AppShell step={6}>
         <div className="mx-auto max-w-lg text-center">
           <div className="card p-8">
             <AlertTriangle className="mx-auto mb-3 h-10 w-10 text-amber-400" />
@@ -366,7 +369,7 @@ export default function Feedback() {
       : {};
 
   return (
-    <AppShell step={5}>
+    <AppShell step={6}>
       <div className="mx-auto max-w-3xl">
         <div className="mb-8 text-center">
           <h1 className="text-2xl font-bold tracking-tight text-white sm:text-3xl">
@@ -454,6 +457,8 @@ export default function Feedback() {
             })}
           </div>
         </section>
+
+        <CriteriaReport criteria={e.criteria} sessionRecords={e.session_records} />
 
         <section className="card p-6">
           <div className="mb-5 flex flex-wrap items-start justify-between gap-3">

@@ -7,11 +7,13 @@ import {
 } from "lucide-react";
 import AppShell from "../components/AppShell";
 import Spinner from "../components/Spinner";
+import { useAuth } from "../context/AuthContext";
 import { useInterview } from "../context/InterviewContext";
-import { API_BASE } from "../lib/api";
+import { apiRequest } from "../lib/api";
 
 export default function CodingAssessment() {
   const navigate = useNavigate();
+  const { getToken } = useAuth();
   const { sessionId, setCodingResult } = useInterview();
 
   const [questions,        setQuestions]        = useState([]);
@@ -35,26 +37,32 @@ export default function CodingAssessment() {
   // Fetch questions on mount
   // ------------------------------------------------------------------
   useEffect(() => {
+    if (!sessionId) {
+      navigate("/workspace", { replace: true });
+      return;
+    }
+
     const fetchQuestions = async () => {
+      const id = encodeURIComponent(sessionId);
       try {
-        if (sessionId) {
-          const sessionResponse = await fetch(
-            `${API_BASE}/api/v1/coding/session/${encodeURIComponent(sessionId)}`
-          );
-          if (!sessionResponse.ok) {
-            throw new Error("Failed to restore the coding session.");
-          }
-          const sessionData = await sessionResponse.json();
-          if (sessionData.status === "pending_interview") {
-            navigate("/interview");
-            return;
-          }
+        const session = await apiRequest(getToken, `/api/v1/coding/session/${id}`);
+        if (session.status === "pending_interview") {
+          navigate("/interview");
+          return;
         }
 
-        const response = await fetch(`${API_BASE}/api/v1/coding/questions`);
-        if (!response.ok) throw new Error("Failed to load questions from database.");
-        const data = await response.json();
+        const data = await apiRequest(
+          getToken,
+          `/api/v1/coding/questions?session_id=${id}`
+        );
         setQuestions(data);
+        // A generated problem comes with starter code for its track's language only.
+        const starters = Object.keys(data[0]?.starter_code || {});
+        if (starters.length) {
+          setLanguage((current) =>
+            starters.includes(current) ? current : starters[0]
+          );
+        }
       } catch (err) {
         setError(err.message);
       } finally {
@@ -62,7 +70,7 @@ export default function CodingAssessment() {
       }
     };
     fetchQuestions();
-  }, [navigate, sessionId]);
+  }, [getToken, navigate, sessionId]);
 
   const currentQ = questions[activeQ];
 
@@ -98,15 +106,13 @@ export default function CodingAssessment() {
     };
 
     try {
-      const response = await fetch(`${API_BASE}/api/v1/coding/execute`, {
-        method:  "POST",
-        headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify(payload),
+      const data = await apiRequest(getToken, "/api/v1/coding/execute", {
+        method: "POST",
+        body:   payload,
       });
-      const data = await response.json();
       setExecutionResult(data);
-    } catch {
-      setExecutionResult({ status: "error", message: "Network Error: Execution engine unreachable." });
+    } catch (err) {
+      setExecutionResult({ status: "error", message: `Could not run the code: ${err.message}` });
     } finally {
       setIsExecuting(false);
     }
@@ -126,12 +132,10 @@ export default function CodingAssessment() {
     };
 
     try {
-      const response = await fetch(`${API_BASE}/api/v1/coding/submit`, {
-        method:  "POST",
-        headers: { "Content-Type": "application/json" },
-        body:    JSON.stringify(payload),
+      const data = await apiRequest(getToken, "/api/v1/coding/submit", {
+        method: "POST",
+        body:   payload,
       });
-      const data = await response.json();
 
       if (data.status === "success") {
         setCodingResult({
@@ -148,34 +152,30 @@ export default function CodingAssessment() {
       } else {
         alert("Evaluation failed: " + data.message);
       }
-    } catch {
-      alert("Network Error: Could not evaluate hidden test cases.");
+    } catch (err) {
+      alert(`Could not evaluate the hidden test cases: ${err.message}`);
     } finally {
       setIsSubmitting(false);
     }
   };
 
   const handleSkipCoding = async () => {
-    if (!sessionId) {
-      navigate("/interview");
+    try {
+      await apiRequest(getToken, "/api/v1/coding/skip", {
+        method: "POST",
+        body: { session_id: sessionId },
+      });
+    } catch (err) {
+      alert(`Could not skip the coding round: ${err.message}`);
       return;
     }
-
-    try {
-      await fetch(`${API_BASE}/api/v1/coding/skip`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session_id: sessionId }),
-      });
-    } finally {
-      setCodingResult({
-        skipped: true,
-        passed: 0,
-        total: 0,
-        session_id: sessionId,
-      });
-      navigate("/interview");
-    }
+    setCodingResult({
+      skipped: true,
+      passed: 0,
+      total: 0,
+      session_id: sessionId,
+    });
+    navigate("/interview");
   };
 
   // ------------------------------------------------------------------
