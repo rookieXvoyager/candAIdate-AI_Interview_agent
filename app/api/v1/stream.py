@@ -167,7 +167,12 @@ async def interview_stream(websocket: WebSocket, session_id: str, token: str = Q
                         session_ref.update({
                             "transcript": firestore.ArrayUnion([
                                 {"speaker": "Candidate", "text": candidate_text},
-                                {"speaker": "Interviewer", "text": clean_response}
+                                {
+                                    "speaker": "Interviewer",
+                                    "text": clean_response,
+                                    # Lets evaluation pick a different judge family.
+                                    "provider": "groq" if agent.using_groq else "gemini",
+                                },
                             ])
                         })
                     except Exception as e:

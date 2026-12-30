@@ -150,8 +150,18 @@ The Coach Agent:
 - Reads the live transcript.
 - Reads MCQ accuracy and breakdown.
 - Reads coding pass rate and submitted verdicts.
-- Produces section feedback and final overall feedback.
-- Uses a deterministic fallback if the LLM fails or the interview has zero
+- Scores four independent criteria from 0 to 3 (`technical_accuracy`,
+  `tradeoff_depth`, `code_explanation_alignment`, `communication_clarity`),
+  writing evidence and reasoning before each score.
+- Runs on a different provider family than the live interviewer
+  (`app/evaluation/judge.py`), then falls back to the interviewer's family.
+- Has every citation checked against the session in Python
+  (`app/evaluation/validator.py`). Ungrounded output is retried once per
+  provider, then discarded.
+- Produces section feedback and final overall feedback. All scores are computed
+  in Python; the interview raw score is the mean criterion score scaled to
+  0-100, leaving out `code_explanation_alignment` when no code was submitted.
+- Uses a deterministic fallback if every judge fails or the interview has zero
   candidate answers.
 
 ## 4. Authentication and Firebase Integration
@@ -387,6 +397,8 @@ The evaluation response includes:
 - `score_breakdown`
 - `section_feedback`
 - `overall_feedback`
+- `criteria` (score, reasoning and citations per criterion)
+- `judge` (provider, interviewer provider, cross-family flag, rejected attempts)
 - legacy `strengths`
 - legacy `weaknesses`
 - legacy `detailed_feedback`
