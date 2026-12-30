@@ -36,11 +36,11 @@ export default class ErrorBoundary extends React.Component {
             <button
               type="button"
               onClick={() => {
-                window.location.href = "/dashboard";
+                window.location.href = "/workspace";
               }}
               className="rounded-lg border border-navy-700 px-4 py-2 text-sm font-semibold text-slate-300"
             >
-              Return to Dashboard
+              Return to Workspace
             </button>
           </div>
         </div>

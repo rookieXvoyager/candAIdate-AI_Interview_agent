@@ -1,10 +1,11 @@
 import { useRef, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import { FileText, UploadCloud, Wand2 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
 import { useInterview } from "../context/InterviewContext";
 import { API_BASE } from "../lib/api";
 import AppShell from "../components/AppShell";
+import SessionOverview from "../components/SessionOverview";
 import Spinner from "../components/Spinner";
 
 const ALLOWED_EXT = [".pdf", ".docx", ".txt"];
@@ -36,21 +37,28 @@ function isAllowed(file) {
   return ALLOWED_EXT.some((ext) => name.endsWith(ext));
 }
 
-export default function Upload() {
+export default function Workspace() {
   const { getToken } = useAuth();
-  const { setProfile, resetInterviewSession } = useInterview();
+  const { track, setTrackId, setProfile, resetInterviewSession } = useInterview();
   const navigate = useNavigate();
   const inputRef = useRef(null);
 
   const [file, setFile] = useState(null);
-  const [jobTitle, setJobTitle] = useState("");
-  const [experience, setExperience] = useState("Mid-Level"); // Default experience
-  const [jdText, setJdText] = useState("");
+  const [jobTitle, setJobTitle] = useState(track?.jobTitle || "");
+  const [experience, setExperience] = useState(track?.experience || "Mid-Level");
+  const [jdText, setJdText] = useState(track?.jdText || "");
   
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [generatingJd, setGeneratingJd] = useState(false);
+
+  // Drop the track and whatever it pre-filled, keeping the user's own edits.
+  const handleClearTrack = () => {
+    if (jobTitle === track.jobTitle) setJobTitle("");
+    if (jdText === track.jdText) setJdText("");
+    setTrackId(null);
+  };
 
   const acceptFile = (f) => {
     setError("");
@@ -153,6 +161,35 @@ export default function Upload() {
           <p className="mt-2 text-slate-400">
             Upload your resume and the role you're targeting.
           </p>
+        </div>
+
+        <div className="card mb-6 flex flex-wrap items-center justify-between gap-x-6 gap-y-2 px-5 py-3 text-sm">
+          {track ? (
+            <>
+              <p className="text-slate-300">
+                Track: <span className="font-semibold text-white">{track.label}</span>
+              </p>
+              <div className="flex gap-5 font-semibold">
+                <Link to="/prep-path" className="text-brand-400 transition hover:text-white">
+                  Change
+                </Link>
+                <button
+                  type="button"
+                  onClick={handleClearTrack}
+                  className="text-slate-400 transition hover:text-white"
+                >
+                  Clear
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p className="text-slate-400">No track selected. Fill in any role below.</p>
+              <Link to="/prep-path" className="font-semibold text-brand-400 transition hover:text-white">
+                Choose a track
+              </Link>
+            </>
+          )}
         </div>
 
         <div className="grid gap-6 md:grid-cols-2">
@@ -293,6 +330,8 @@ export default function Upload() {
             {busy ? "Analyzing…" : "Analyze & Continue"}
           </button>
         </div>
+
+        <SessionOverview />
       </div>
     </AppShell>
   );

@@ -127,7 +127,7 @@ export default function History() {
             </p>
           </div>
           <Link
-            to="/dashboard"
+            to="/workspace"
             className="btn-primary"
             onClick={resetInterviewSession}
           >
@@ -152,7 +152,7 @@ export default function History() {
             <p className="mt-2 max-w-sm text-sm text-slate-400">
               Start your first mock interview and your sessions will show up here.
             </p>
-            <Link to="/dashboard" className="btn-primary mt-6">
+            <Link to="/workspace" className="btn-primary mt-6">
               Start practicing
             </Link>
           </div>

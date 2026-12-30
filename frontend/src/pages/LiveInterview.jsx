@@ -300,7 +300,7 @@ export default function LiveInterview() {
 
   useEffect(() => {
     if (!sessionId) {
-      navigate("/dashboard", { replace: true });
+      navigate("/workspace", { replace: true });
       return;
     }
 

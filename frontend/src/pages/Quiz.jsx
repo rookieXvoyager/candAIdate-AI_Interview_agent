@@ -40,7 +40,7 @@ export default function Quiz() {
 
   // If state was lost (hard refresh), send the user back to the start.
   useEffect(() => {
-    if (!assessment) navigate("/dashboard", { replace: true });
+    if (!assessment) navigate("/workspace", { replace: true });
   }, [assessment, navigate]);
 
   useEffect(() => {

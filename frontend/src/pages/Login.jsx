@@ -91,7 +91,7 @@ export default function Login() {
   useEffect(() => {
     if (currentUser) {
       resetLoginState();
-      navigate("/dashboard", { replace: true });
+      navigate("/welcome", { replace: true });
     }
   }, [currentUser, navigate]);
 
@@ -157,7 +157,7 @@ export default function Login() {
       } else {
         await signIn(formEmail, formPassword);
       }
-      navigate("/dashboard");
+      navigate("/welcome");
     } catch (err) {
       const code = err?.code || "";
       const message = friendlyError(code);
@@ -173,7 +173,7 @@ export default function Login() {
       setBusy(true);
       setActiveProvider(providerName);
       await signInWithProvider(providerName);
-      navigate("/dashboard", { replace: true });
+      navigate("/welcome", { replace: true });
     } catch (err) {
       if (
         err.code === "auth/popup-closed-by-user" ||
