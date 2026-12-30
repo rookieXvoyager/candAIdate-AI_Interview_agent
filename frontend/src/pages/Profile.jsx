@@ -26,7 +26,7 @@ export default function Profile() {
 
   // Guard against a hard refresh that loses in-memory profile state.
   useEffect(() => {
-    if (!profile) navigate("/dashboard", { replace: true });
+    if (!profile) navigate("/workspace", { replace: true });
   }, [profile, navigate]);
 
   if (!profile) return null;

@@ -1,4 +1,5 @@
 import { createContext, useContext, useEffect, useState } from "react";
+import { getTrack } from "../lib/tracks";
 
 const InterviewContext = createContext(null);
 
@@ -36,6 +37,13 @@ export function InterviewProvider({ children }) {
   const [evaluation, setEvaluationState] = useState(
     () => readTaggedResult("candAIdate.evaluation", storedSessionId)
   );
+
+  // Preparation track chosen on /prep-path. It is a setup preference rather than
+  // session data, so resetInterviewSession leaves it alone.
+  const [trackId, setTrackId] = useState(
+    () => sessionStorage.getItem("candAIdate.trackId") || null
+  );
+  const track = getTrack(trackId);
 
   const clearResultStorage = () => {
     sessionStorage.removeItem("candAIdate.mcqResult");
@@ -88,6 +96,14 @@ export function InterviewProvider({ children }) {
   };
 
   useEffect(() => {
+    if (trackId) {
+      sessionStorage.setItem("candAIdate.trackId", trackId);
+    } else {
+      sessionStorage.removeItem("candAIdate.trackId");
+    }
+  }, [trackId]);
+
+  useEffect(() => {
     if (sessionId) {
       sessionStorage.setItem("candAIdate.sessionId", sessionId);
     } else {
@@ -137,6 +153,8 @@ export function InterviewProvider({ children }) {
   }, [evaluation, sessionId]);
 
   const value = {
+    track,
+    setTrackId,
     profile,
     setProfile,
     assessment,

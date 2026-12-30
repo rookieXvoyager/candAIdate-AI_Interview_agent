@@ -1,8 +1,9 @@
 import { Routes, Route, Navigate } from "react-router-dom";
 import ProtectedRoute from "./components/ProtectedRoute";
 import Login from "./pages/Login";
-import Dashboard from "./pages/Dashboard"; // <-- ADDED THIS
-import Upload from "./pages/Upload";
+import Welcome from "./pages/Welcome";
+import PrepPath from "./pages/PrepPath";
+import Workspace from "./pages/Workspace";
 import Profile from "./pages/Profile";
 import Quiz from "./pages/Quiz";
 import CodingAssessment from "./pages/CodingAssessment";
@@ -12,28 +13,40 @@ import History from "./pages/History";
 export default function App() {
   return (
     <Routes>
-      <Route path="/" element={<Navigate to="/dashboard" replace />} />
+      <Route path="/" element={<Navigate to="/welcome" replace />} />
       <Route path="/login" element={<Login />} />
 
-      {/* New Dashboard Landing Page */}
+      {/* Post-login overview → track selection → workspace */}
       <Route
-        path="/dashboard"
+        path="/welcome"
         element={
           <ProtectedRoute>
-            <Dashboard />
+            <Welcome />
+          </ProtectedRoute>
+        }
+      />
+      <Route
+        path="/prep-path"
+        element={
+          <ProtectedRoute>
+            <PrepPath />
           </ProtectedRoute>
         }
       />
 
-      {/* Step 1 — Upload (now mapped to /setup) */}
+      {/* Interview stage 1 — resume and job description */}
       <Route
-        path="/setup"
+        path="/workspace"
         element={
           <ProtectedRoute>
-            <Upload />
+            <Workspace />
           </ProtectedRoute>
         }
       />
+
+      {/* Former URLs of the workspace */}
+      <Route path="/dashboard" element={<Navigate to="/workspace" replace />} />
+      <Route path="/setup" element={<Navigate to="/workspace" replace />} />
       
       <Route
         path="/profile"
@@ -86,7 +99,7 @@ export default function App() {
         }
       />
 
-      <Route path="*" element={<Navigate to="/dashboard" replace />} />
+      <Route path="*" element={<Navigate to="/welcome" replace />} />
     </Routes>
   );
 }

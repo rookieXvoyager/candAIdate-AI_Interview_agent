@@ -279,7 +279,7 @@ export default function Feedback() {
 
   useEffect(() => {
     if (!sessionId) {
-      navigate("/dashboard", { replace: true });
+      navigate("/workspace", { replace: true });
       return;
     }
     if (evaluation || requestedRef.current) return;
@@ -330,10 +330,10 @@ export default function Feedback() {
                 Retry Generating Feedback
               </button>
               <button
-                onClick={() => navigate("/dashboard")}
+                onClick={() => navigate("/workspace")}
                 className="btn-ghost"
               >
-                Return to Dashboard
+                Return to Workspace
               </button>
             </div>
           </div>
@@ -505,7 +505,7 @@ export default function Feedback() {
         </section>
 
         <div className="mt-8 flex justify-center">
-          <button onClick={() => navigate("/dashboard")} className="btn-ghost">
+          <button onClick={() => navigate("/workspace")} className="btn-ghost">
             Run another interview
           </button>
         </div>
