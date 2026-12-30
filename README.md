@@ -519,3 +519,14 @@ cd ..
 python3 -m compileall -q app
 docker compose config --quiet
 ```
+
+### Evaluation judge
+
+`pytest -q` runs offline. To check how the live Gemini and Groq judges grade the
+15 golden transcripts (spends API quota, needs both keys in `.env`):
+
+```bash
+python -m scripts.evals
+```
+
+Use `--provider groq` or `--case strong_two_sum` for a smaller run.

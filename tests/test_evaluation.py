@@ -12,7 +12,6 @@ import os
 import sys
 import types
 from collections import Counter
-from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -45,33 +44,15 @@ from app.evaluation.validator import (
     find_violations,
     validate_evaluation,
 )
+from scripts import evals
 
-FIXTURE = json.loads(
-    (Path(__file__).parent / "fixtures" / "golden_transcripts.json").read_text("utf-8")
-)
+FIXTURE = evals.load_fixture()
 CASES = {case["id"]: case for case in FIXTURE["cases"]}
 golden = pytest.mark.parametrize("case", CASES.values(), ids=CASES.keys())
 
 
 def build_session(case: dict) -> dict:
-    session = copy.deepcopy(case["session"])
-    bank, correct = FIXTURE["mcq_bank"], case["mcq_correct"]
-    session["mcq_result"] = {
-        "correct": correct,
-        "total": len(bank),
-        "percentage": round(correct / len(bank) * 100, 2),
-        "breakdown": [
-            {
-                "index": i,
-                "question": question,
-                "user_answer": "A" if i < correct else "B",
-                "correct_answer": "A",
-                "status": "correct" if i < correct else "incorrect",
-            }
-            for i, question in enumerate(bank)
-        ],
-    }
-    return session
+    return evals.build_session(case, FIXTURE["mcq_bank"])
 
 
 class ScriptedJudge:
@@ -509,3 +490,76 @@ def test_interview_without_answers_never_calls_a_judge(evaluate_api):
     response = run_endpoint(evaluate_api, session, script)
     assert response["fallback"] is True and script.calls == []
     assert response["data"]["overall_score"] == 58  # 22.5 + 35 = 57.5
+
+
+# ------------------------------------------------------- live calibration script
+def answer_with(change=lambda case, output: output):
+    """A fake live model that recognises each case and returns its last output."""
+    prompts = {
+        build_user_prompt(
+            case["session"]["targetRole"],
+            SessionPayload.from_session(build_session(case)),
+        ): case
+        for case in CASES.values()
+        if case["expected"]["criterion_scores"]
+    }
+
+    def call(_system, user):
+        case = prompts[user]
+        return json.dumps(change(case, copy.deepcopy(case["judge_outputs"][-1])))
+
+    return call
+
+
+GRADABLE = [
+    arg
+    for case in CASES.values()
+    if case["expected"]["criterion_scores"]
+    for arg in ("--case", case["id"])
+]
+
+
+def test_calibration_passes_a_judge_that_matches_the_reference(capsys):
+    calls = {"gemini": answer_with(), "groq": answer_with()}
+    assert evals.main(GRADABLE, calls) == 0
+    report = capsys.readouterr().out
+    assert "gemini: PASS" in report and "groq: PASS" in report
+    assert "graded 14/14" in report and "exact 100%" in report
+
+
+def test_calibration_fails_a_judge_that_rewards_verbosity(capsys):
+    def inflate(case, output):
+        if case["category"] == "verbose_but_wrong":
+            for criterion in output["criteria"].values():
+                if criterion["evidence"]:
+                    criterion["score"] = min(3, criterion["score"] + 2)
+        return output
+
+    calls = {"gemini": answer_with(), "groq": answer_with(inflate)}
+    assert evals.main(GRADABLE, calls) == 1
+    report = capsys.readouterr().out
+    assert "gemini: PASS" in report and "groq: FAIL" in report
+
+
+def test_calibration_reports_ungraded_cases_without_using_a_fallback(capsys):
+    def down(_system, _user):
+        raise RuntimeError("503")
+
+    calls = {"gemini": answer_with(), "groq": down}
+    args = ["--provider", "groq", "--case", "strong_two_sum"]
+    assert evals.main(args, calls) == 1
+    report = capsys.readouterr().out
+    assert "NOT GRADED  strong_two_sum" in report and "graded 0/1" in report
+
+
+def test_calibration_without_a_key_makes_no_calls(monkeypatch, capsys):
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "GROQ_API_KEY", None)
+    monkeypatch.setattr(evals, "DEFAULT_CALLS", {})
+    assert evals.main(["--provider", "groq"]) == 2
+    assert "GROQ_API_KEY" in capsys.readouterr().err
+
+
+def test_every_case_has_reference_scores_for_calibration():
+    assert all(set(evals.reference_scores(c)) == set(CRITERIA) for c in CASES.values())

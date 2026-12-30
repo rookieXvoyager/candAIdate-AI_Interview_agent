@@ -3139,6 +3139,12 @@
         "criterion_scores": null,
         "interview_score": null,
         "overall_score": 55
+      },
+      "reference_scores": {
+        "technical_accuracy": 2,
+        "tradeoff_depth": 0,
+        "code_explanation_alignment": 2,
+        "communication_clarity": 2
       }
     }
   ]
